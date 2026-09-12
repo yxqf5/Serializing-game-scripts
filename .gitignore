@@ -33,3 +33,7 @@ _shot_*.png
 
 # 助手配置备份与本机快照（运行时数据，不入库）
 backup/
+
+# 设计稿工作目录（superdesign 画布产物，不入库）
+.superdesign/
+一键长草助手Qt/

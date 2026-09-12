@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""日志面板:运行日志展示/着色 + 工具栏(跟随/复制/清空/导出/目录/导入/专注)。
+"""日志面板:运行日志展示/着色 + 工具栏(跟随/复制/清空/导出/目录/导入/历史/专注)。
 
 移植自 tkinter 版:_build_log_panel(650)/_render_log_store(2931)/_insert_log_batch(2946)/
 _on_log_scroll(2976)/_update_log_toolbar(3000)/_flush_log_count(3013)/_copy_log(3020)/
@@ -14,12 +14,14 @@ from PySide6.QtGui import (
     QColor, QGuiApplication, QTextCharFormat, QTextCursor, QTextOption,
 )
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
-    QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
+    QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QVBoxLayout,
+    QWidget,
 )
 
 from ui_helpers import group_tagged_lines
 
+import log_saver
 import ui_qt.core_glue as glue
 from ui_qt import theme
 
@@ -49,21 +51,45 @@ class LogPanel(QWidget):
         t = self._theme()
         settings = self._settings()
 
+        # 整体 = 一张深色终端卡(明暗两主题下观感一致):头部工具栏 + 日志正文
         root = QVBoxLayout(self)
-        root.setContentsMargins(6, 4, 6, 2)
-        root.setSpacing(4)
+        root.setContentsMargins(18, 0, 18, 8)
+        root.setSpacing(0)
+
+        console = QFrame()
+        console.setObjectName("logConsole")
+        console.setStyleSheet(
+            "QFrame#logConsole { background:%s; border:1px solid %s; }"
+            % (t["log_bg"], t["log_line"]))
+        root.addWidget(console, 1)
+
+        cv = QVBoxLayout(console)
+        cv.setContentsMargins(0, 0, 0, 0)
+        cv.setSpacing(0)
 
         # ---- 工具栏(顺序照旧:跟随/复制/清空/导出/目录/导入/专注) ----
         head = QWidget()
+        head.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        head.setStyleSheet("background:%s; border-bottom:1px solid %s;"
+                           % (t["log_bar"], t["log_line"]))
         hl = QHBoxLayout(head)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(6)
+        hl.setContentsMargins(14, 7, 10, 7)
+        hl.setSpacing(8)
+        self.log_tag_lbl = QLabel("RUN LOG")
+        self.log_tag_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_tag_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_accent"])
+        hl.addWidget(self.log_tag_lbl)
         self.log_title_lbl = QLabel("运行日志")
-        self.log_title_lbl.setFont(theme.font(settings, 13, True))
+        self.log_title_lbl.setFont(theme.font(settings, 12, True))
+        self.log_title_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_fg"])
         hl.addWidget(self.log_title_lbl)
+        self.log_save_lbl = QLabel("自动保存到 logs\\YYYY-MM-DD.md")
+        self.log_save_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_save_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
+        hl.addWidget(self.log_save_lbl)
         self.log_count_lbl = QLabel("")
-        self.log_count_lbl.setFont(theme.font(settings, 9))
-        self.log_count_lbl.setStyleSheet("color:%s;" % t["sub"])
+        self.log_count_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_count_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
         hl.addWidget(self.log_count_lbl)
         hl.addStretch(1)
 
@@ -83,6 +109,8 @@ class LogPanel(QWidget):
         hl.addWidget(self._dir_btn)
         self._import_btn = self._tool_button("导入", self._import_log)
         hl.addWidget(self._import_btn)
+        self._history_btn = self._tool_button("历史", self._open_log_history)
+        hl.addWidget(self._history_btn)
 
         self.log_focus_btn = QPushButton("□ 专注")
         self.log_focus_btn.setFont(theme.font(settings, 9))
@@ -92,9 +120,10 @@ class LogPanel(QWidget):
         hl.addWidget(self.log_focus_btn)
         self._toolbar_btns = [
             self.log_follow_btn, self._copy_btn, self._clear_btn,
-            self._export_btn, self._dir_btn, self._import_btn, self.log_focus_btn,
+            self._export_btn, self._dir_btn, self._import_btn,
+            self._history_btn, self.log_focus_btn,
         ]
-        root.addWidget(head)
+        cv.addWidget(head)
 
         # ---- 日志正文:只读、自动折行、600 行上限 ----
         self.text_edit = QPlainTextEdit()
@@ -105,7 +134,7 @@ class LogPanel(QWidget):
         self.text_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.text_edit.setWordWrapMode(QTextOption.WrapMode.WordWrap)  # 按词折行(旧 wrap="word")
         self.text_edit.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        root.addWidget(self.text_edit, 1)
+        cv.addWidget(self.text_edit, 1)
 
         # 滚动 → 跟随态(移植 _on_log_scroll 语义)
         sb = self.text_edit.verticalScrollBar()
@@ -128,10 +157,18 @@ class LogPanel(QWidget):
         name = self._settings().get("theme", theme.DEFAULT_THEME)
         return theme.THEMES.get(name, theme.THEMES[theme.DEFAULT_THEME])
 
+    def _dark_ghost_qss(self):
+        """工具栏按钮:深色终端头上的幽灵按钮(不随明暗主题反转)。"""
+        t = self._theme()
+        return ("QPushButton { background:transparent; color:%s; border:none; padding:3px 8px; }"
+                "QPushButton:hover { color:%s; background:transparent; }"
+                % (t["log_sub"], t["log_fg"]))
+
     def _tool_button(self, text, slot):
         btn = QPushButton(text)
         btn.setFont(theme.font(self._settings(), 9))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setStyleSheet(self._dark_ghost_qss())
         btn.clicked.connect(slot)
         return btn
 
@@ -216,12 +253,21 @@ class LogPanel(QWidget):
 
     # ================= 工具栏 =================
     def refresh_toolbar(self) -> None:
-        """刷新跟随按钮文案/颜色、行数计数与各按钮字体(主题/字号变化后也走这里)。"""
+        """刷新工具栏字体/配色、行数计数与各按钮(主题/字号变化后也走这里)。"""
         settings = self._settings()
+        t = self._theme()
         for btn in self._toolbar_btns:
             btn.setFont(theme.font(settings, 9))
-        self.log_title_lbl.setFont(theme.font(settings, 13, True))
-        self.log_count_lbl.setFont(theme.font(settings, 9))
+            if btn is not self.log_follow_btn:
+                btn.setStyleSheet(self._dark_ghost_qss())
+        self.log_title_lbl.setFont(theme.font(settings, 12, True))
+        self.log_title_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_fg"])
+        self.log_tag_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_tag_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_accent"])
+        self.log_save_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_save_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
+        self.log_count_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_count_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
         self._update_log_toolbar()
         self._flush_log_count()
 
@@ -232,11 +278,13 @@ class LogPanel(QWidget):
 
     def _update_log_toolbar(self):
         t = self._theme()
-        text = "● 跟随最新" if self._log_follow else "○ 已暂停 · 跟随最新"
+        text = "● 跟随最新" if self._log_follow else "○ 已暂停 · 点此跟随"
         self.log_follow_btn.setText(text)
+        # 按钮常驻深色终端头上:跟随=终端强调色,暂停=金色提醒(不用明暗主题的语义色)
         self.log_follow_btn.setStyleSheet(
-            "color:%s;" % (t["ok"] if self._log_follow else t["warn"]))
-        # 刷屏时节流:行数至多每 200ms 刷新一次(旧 _update_log_toolbar)
+            "QPushButton { background:transparent; border:none; padding:3px 8px; color:%s; }"
+            % (t["log_accent"] if self._log_follow else t["log_gold"]))
+        # 刷屏时节流:行数至多每 200ms 刷新一次
         if not self._count_timer.isActive():
             self._count_timer.start()
 
@@ -296,30 +344,150 @@ class LogPanel(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "打开失败", str(e))
 
-    # ================= 导入 / 查看器 =================
+    # ================= 导入 / 历史 / 查看器 =================
+    @staticmethod
+    def _read_log_text(path) -> str:
+        """读日志文本：utf-8-sig 失败回退 gbk（OSError 由调用方处理）。"""
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                return f.read()
+        except (UnicodeDecodeError, OSError):
+            with open(path, "r", encoding="gbk", errors="replace") as f:
+                return f.read()
+
+    @staticmethod
+    def _cap_view_lines(text, limit=20000):
+        """超大文本只保留尾部展示，避免查看窗口一次性插入卡死界面。"""
+        view_lines = text.splitlines()
+        if len(view_lines) > limit:
+            total = len(view_lines)
+            view_lines = view_lines[-limit:]
+            view_lines.insert(0, "⚠ 文件过大（共 %d 行），仅显示最后 %d 行。" % (total, limit))
+            return "\n".join(view_lines)
+        return text
+
     def _import_log(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入日志文件", "",
+            self, "导入日志文件", glue.LOG_DIR,
             "Markdown/日志 (*.md *.txt *.log);;所有文件 (*.*)")
         if not path:
             return
         try:
-            with open(path, "r", encoding="utf-8-sig") as f:
-                text = f.read()
-        except (UnicodeDecodeError, OSError):
-            try:
-                with open(path, "r", encoding="gbk", errors="replace") as f:
-                    text = f.read()
-            except OSError as e:
-                QMessageBox.critical(self, "导入失败", str(e))
+            text = self._read_log_text(path)
+        except OSError as e:
+            QMessageBox.critical(self, "导入失败", str(e))
+            return
+        self._show_log_viewer(os.path.basename(path), self._cap_view_lines(text))
+
+    def _open_log_history(self):
+        """按天回顾已自动保存的运行日志：选日期 → 选当天某次运行 → 查看。"""
+        days = log_saver.list_log_days(glue.LOG_DIR)
+        if not days:
+            QMessageBox.information(
+                self, "历史日志",
+                "还没有已保存的运行日志。\n每轮任务结束会自动保存到 logs\\YYYY-MM-DD.md。")
+            return
+        settings = self._settings()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("历史日志")
+        dlg.resize(880, 560)
+        dlg.setMinimumSize(660, 430)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+
+        tip = QLabel("选择日期和当天的运行记录，双击记录（或点「查看选中」）即可回顾；"
+                     "「查看全天」打开当天完整文件。")
+        tip.setFont(theme.font(settings, 9))
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        body = QHBoxLayout()
+        body.setSpacing(10)
+
+        def _list_header(text):
+            lbl = QLabel(text)
+            lbl.setFont(theme.font(settings, 10, True))
+            return lbl
+
+        day_box = QVBoxLayout()
+        day_box.addWidget(_list_header("日期（新 → 旧）"))
+        day_list = QListWidget()
+        day_list.setFont(theme.font(settings, 10))
+        for d in days:
+            day_list.addItem(d)
+        day_box.addWidget(day_list, 1)
+        body.addLayout(day_box, 2)
+
+        rec_box = QVBoxLayout()
+        rec_box.addWidget(_list_header("当天的运行记录"))
+        rec_list = QListWidget()
+        rec_list.setFont(theme.font(settings, 10))
+        rec_box.addWidget(rec_list, 1)
+        body.addLayout(rec_box, 3)
+        lay.addLayout(body, 1)
+
+        state = {"day_row": -1, "records": []}   # records: [(title, text), ...]
+
+        def load_day(row):
+            state["day_row"] = row
+            state["records"] = []
+            rec_list.clear()
+            if row < 0 or row >= len(days):
                 return
-        # 超大文件只保留尾部展示,避免查看窗口一次性插入卡死界面
-        view_lines = text.splitlines()
-        if len(view_lines) > 20000:
-            view_lines = view_lines[-20000:]
-            view_lines.insert(0, "⚠ 文件过大（共 %d 行），仅显示最后 20000 行。" % len(text.splitlines()))
-            text = "\n".join(view_lines)
-        self._show_log_viewer(os.path.basename(path), text)
+            path = os.path.join(glue.LOG_DIR, days[row])
+            try:
+                state["records"] = log_saver.split_run_records(
+                    self._read_log_text(path))
+            except OSError as e:
+                QMessageBox.critical(dlg, "读取失败", str(e))
+                return
+            if not state["records"]:
+                rec_list.addItem("（当天没有运行记录）")
+                return
+            for title, _text in state["records"]:
+                rec_list.addItem(title)
+
+        def view_selected():
+            row = rec_list.currentRow()
+            if state["day_row"] < 0 or not (0 <= row < len(state["records"])):
+                QMessageBox.information(dlg, "历史日志", "请先选择一条运行记录。")
+                return
+            title, text = state["records"][row]
+            self._show_log_viewer("%s · %s" % (days[state["day_row"]], title),
+                                  self._cap_view_lines(text))
+
+        def view_whole_day():
+            row = day_list.currentRow()
+            if row < 0 or row >= len(days):
+                QMessageBox.information(dlg, "历史日志", "请先选择一个日期。")
+                return
+            path = os.path.join(glue.LOG_DIR, days[row])
+            try:
+                text = self._read_log_text(path)
+            except OSError as e:
+                QMessageBox.critical(dlg, "读取失败", str(e))
+                return
+            self._show_log_viewer(days[row], self._cap_view_lines(text))
+
+        day_list.currentRowChanged.connect(load_day)
+        rec_list.itemDoubleClicked.connect(lambda _item: view_selected())
+        day_list.itemDoubleClicked.connect(lambda _item: view_whole_day())
+        day_list.setCurrentRow(0)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        for text, slot in (("查看全天", view_whole_day),
+                           ("查看选中", view_selected),
+                           ("打开日志目录", self._open_log_dir),
+                           ("关闭", dlg.close)):
+            btn = QPushButton(text)
+            btn.setFont(theme.font(settings, 10))
+            btn.clicked.connect(slot)
+            btns.addWidget(btn)
+        lay.addLayout(btns)
+
+        dlg.exec()
 
     def _show_log_viewer(self, title, text):
         """独立只读窗口展示导入的日志,保留按级别的着色(旧 _show_log_viewer)。"""

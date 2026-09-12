@@ -131,6 +131,45 @@ def append_run_record(log_dir, record_text, now=None):
     return os.path.abspath(path), record_no
 
 
+def list_log_days(log_dir):
+    """返回 logs 目录下的日志文件名列表（YYYY-MM-DD.md），按日期倒序。"""
+    try:
+        names = os.listdir(log_dir)
+    except OSError:
+        return []
+    days = [n for n in names if _DATE_RE.match(n)]
+    days.sort(reverse=True)
+    return days
+
+
+def split_run_records(md_text):
+    """把一天的 md 文本拆成运行记录 [(标题, 记录全文), ...]。
+
+    记录以「## 运行记录」行开始，到「---」分隔线或下一个记录标题/文件末尾
+    为止。返回 [(去掉「## 」前缀的标题行, 含标题行的完整记录文本), ...]；
+    文件头（「# 运行日志 · 日期」等）不属于任何记录，不返回。
+    """
+    records = []
+    cur_title = None
+    cur_lines = []
+    for line in md_text.splitlines():
+        if line.startswith("## 运行记录"):
+            if cur_title is not None:
+                records.append((cur_title, "\n".join(cur_lines).strip("\n")))
+            cur_title = line[3:].strip()
+            cur_lines = [line]
+        elif cur_title is not None:
+            if line.strip() == "---":
+                records.append((cur_title, "\n".join(cur_lines).strip("\n")))
+                cur_title = None
+                cur_lines = []
+            else:
+                cur_lines.append(line)
+    if cur_title is not None:
+        records.append((cur_title, "\n".join(cur_lines).strip("\n")))
+    return records
+
+
 def cleanup_old_logs(log_dir, retention, now=None):
     """
     删除超过保留天数的日志文件；retention 为 None 时不清理。
