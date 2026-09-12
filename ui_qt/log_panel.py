@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""日志面板:运行日志展示/着色 + 工具栏(跟随/复制/清空/导出/目录/导入/历史/专注)。
+"""日志面板:运行日志展示/着色 + 工具栏(跟随/复制/清空/导出/历史/专注)。
 
 移植自 tkinter 版:_build_log_panel(650)/_render_log_store(2931)/_insert_log_batch(2946)/
 _on_log_scroll(2976)/_update_log_toolbar(3000)/_flush_log_count(3013)/_copy_log(3020)/
@@ -105,10 +105,6 @@ class LogPanel(QWidget):
         hl.addWidget(self._clear_btn)
         self._export_btn = self._tool_button("导出", self._export_log)
         hl.addWidget(self._export_btn)
-        self._dir_btn = self._tool_button("目录", self._open_log_dir)
-        hl.addWidget(self._dir_btn)
-        self._import_btn = self._tool_button("导入", self._import_log)
-        hl.addWidget(self._import_btn)
         self._history_btn = self._tool_button("历史", self._open_log_history)
         hl.addWidget(self._history_btn)
 
@@ -120,8 +116,7 @@ class LogPanel(QWidget):
         hl.addWidget(self.log_focus_btn)
         self._toolbar_btns = [
             self.log_follow_btn, self._copy_btn, self._clear_btn,
-            self._export_btn, self._dir_btn, self._import_btn,
-            self._history_btn, self.log_focus_btn,
+            self._export_btn, self._history_btn, self.log_focus_btn,
         ]
         cv.addWidget(head)
 
@@ -344,7 +339,7 @@ class LogPanel(QWidget):
         except Exception as e:
             QMessageBox.critical(self, "打开失败", str(e))
 
-    # ================= 导入 / 历史 / 查看器 =================
+    # ================= 历史 / 查看器 =================
     @staticmethod
     def _read_log_text(path) -> str:
         """读日志文本：utf-8-sig 失败回退 gbk（OSError 由调用方处理）。"""
@@ -365,19 +360,6 @@ class LogPanel(QWidget):
             view_lines.insert(0, "⚠ 文件过大（共 %d 行），仅显示最后 %d 行。" % (total, limit))
             return "\n".join(view_lines)
         return text
-
-    def _import_log(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入日志文件", glue.LOG_DIR,
-            "Markdown/日志 (*.md *.txt *.log);;所有文件 (*.*)")
-        if not path:
-            return
-        try:
-            text = self._read_log_text(path)
-        except OSError as e:
-            QMessageBox.critical(self, "导入失败", str(e))
-            return
-        self._show_log_viewer(os.path.basename(path), self._cap_view_lines(text))
 
     def _open_log_history(self):
         """按天回顾已自动保存的运行日志：选日期 → 选当天某次运行 → 查看。"""
