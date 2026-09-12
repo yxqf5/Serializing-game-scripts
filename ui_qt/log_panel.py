@@ -510,7 +510,7 @@ class LogPanel(QWidget):
         txt.setObjectName("logview")
         txt.setReadOnly(True)
         txt.setFont(theme.font(settings, 12))
-        txt.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoLineWrap)
+        txt.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         formats = self._build_formats()
         cursor = txt.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
