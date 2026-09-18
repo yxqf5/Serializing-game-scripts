@@ -15,6 +15,10 @@ import schedule_core
 
 import ui_qt.core_glue as glue
 from ui_qt import theme
+try:
+    from ui_qt.glass import GlassCard
+except Exception:
+    GlassCard = None
 from ui_qt.widgets import SegmentedControl, Switch
 
 from PySide6.QtCore import Qt, QTime, Signal, QUrl
@@ -425,10 +429,14 @@ class SettingsPage(QWidget):
     # ---- 分区卡片 / 锚点 ----
     def _section(self, root, key, index, title, desc):
         t = _theme_of(self.main.settings)
-        card = QFrame()
-        card.setObjectName("secCard")
-        card.setStyleSheet("QFrame#secCard { background:%s; border:1px solid %s; }"
-                           % (t["card"], t["line"]))
+        if GlassCard is not None and t.get("wallpaper"):
+            card = GlassCard(self.main.settings)   # 液态玻璃:材质自绘
+            card.setObjectName("secCard")
+        else:
+            card = QFrame()
+            card.setObjectName("secCard")
+            card.setStyleSheet("QFrame#secCard { background:%s; border:1px solid %s; }"
+                               % (t["card"], t["line"]))
         v = QVBoxLayout(card)
         v.setContentsMargins(16, 14, 16, 14)
         v.setSpacing(8)
@@ -489,8 +497,9 @@ class SettingsPage(QWidget):
 
         # 分区卡内联配色随主题重刷(切主题后不再残留旧色)
         for card, d, head in self._styled_sections:
-            card.setStyleSheet("QFrame#secCard { background:%s; border:1px solid %s; }"
-                               % (t["card"], t["line"]))
+            if not (GlassCard is not None and isinstance(card, GlassCard)):
+                card.setStyleSheet("QFrame#secCard { background:%s; border:1px solid %s; }"
+                                   % (t["card"], t["line"]))
             d.setStyleSheet("color:%s;" % t["sub"])
             head.setFont(theme.font_display(s, 13, True))
 
