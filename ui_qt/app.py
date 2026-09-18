@@ -14,12 +14,13 @@ import sys
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMainWindow,
-    QMessageBox, QProgressBar, QPushButton, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
+    QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 import preflight
+import power_ctrl
 import runner_core
 import display_ctrl
 import schedule_core
@@ -28,6 +29,7 @@ from ui_helpers import LogStore, clamp_window_bounds
 
 import ui_qt.core_glue as glue
 from ui_qt import theme
+from ui_qt import widgets
 from ui_qt.add_page import AddPage
 from ui_qt.dialogs import ScheduleCountdownDialog
 from ui_qt.edit_page import EditPage
@@ -40,6 +42,31 @@ from ui_qt.wizard_page import WizardPage
 MIN_W, MIN_H = 940, 660
 APP_USER_MODEL_ID = "Games.Py.SerialRunner.GameAssistant.1"
 APP_ICON_PNG = resource_path("assets", "icons", "app.png")
+# 单实例锁:打包版与源码版共用一个 key——任何时刻只允许一个助手在运行,
+# 防止两个实例各自记着定时时刻、到点抢鼠标(2026-09-14 双开事故)
+SINGLE_INSTANCE_KEY = "Games.Py.SerialRunner.GameAssistant.Qt"
+
+
+def _single_instance_server(key=SINGLE_INSTANCE_KEY):
+    """尝试成为唯一实例。
+
+    成功 → 返回已监听的 QLocalServer;已有实例在运行 → 通过本地套接字通知
+    它把主窗口带到前台,返回 None(调用方应直接退出)。QLocalServer 随进程
+    退出自动销毁,不会阻塞下次启动;removeServer 兜底清理异常残留。
+    """
+    from PySide6 import QtNetwork
+    sock = QtNetwork.QLocalSocket()
+    sock.connectToServer(key)
+    if sock.waitForConnected(300):
+        sock.write(b"show")
+        sock.waitForBytesWritten(300)
+        sock.disconnectFromServer()
+        return None
+    QtNetwork.QLocalServer.removeServer(key)
+    server = QtNetwork.QLocalServer()
+    if not server.listen(key):
+        return None   # 监听失败按"无法确认唯一"处理,宁可不启动
+    return server
 
 
 def _set_app_user_model_id():
@@ -67,6 +94,9 @@ class MainWindow(QMainWindow):
         self._cards_disabled = None    # 卡片控制态(运行中禁用)
         self._sched_next = None        # 定时任务下次触发时刻(None=未启用)
         self._scheduled_preflight = False  # 本轮前检查来自定时触发(警告不弹窗)
+        self._sched_awake_held = False     # 定时等待期间的防睡眠是否由本窗口持有
+        self._force_quit = False           # 托盘「退出」置位:closeEvent 走真正退出
+        self._tray_hint_shown = False      # 首次最小化到托盘的气泡只提示一次
 
         self.setWindowTitle("一键长草 · 游戏串行助手")
         self.setMinimumSize(MIN_W, MIN_H)
@@ -74,6 +104,7 @@ class MainWindow(QMainWindow):
             self.setWindowIcon(QIcon(APP_ICON_PNG))
         except Exception:
             pass
+        theme.load_bundled_fonts()   # 内置 Space Grotesk(失败静默回退系统字体)
         self._restore_window_geometry()
 
         # 防抖定时器:窗口几何 500ms / 设置 350ms
@@ -104,6 +135,10 @@ class MainWindow(QMainWindow):
         self._sched_timer.timeout.connect(self._sched_tick)
         self._sched_timer.start()
 
+        # 系统托盘:关闭窗口可只隐藏到托盘(设置项 close_to_tray,默认开),
+        # 防止顺手点 X 把定时任务/挂机流程整个关掉
+        self._build_tray()
+
         # 上次异常退出遗留的分辨率切换,启动时自动恢复(崩溃兜底)
         _done, _msg = display_ctrl.restore_if_needed()
         self._startup_display_msg = _msg if _done else None
@@ -122,7 +157,12 @@ class MainWindow(QMainWindow):
 
     # ================= 外壳 =================
     def _build_shell(self):
-        central = QWidget()
+        # 液态玻璃主题:中央画布整面绘制壁纸,其余容器在 QSS 里保持透明
+        try:
+            from ui_qt.glass import GlassCanvas
+            central = GlassCanvas(self.settings)
+        except Exception:
+            central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
@@ -130,6 +170,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_sidebar())
 
         body = QWidget()
+        body.setObjectName("glassBody")   # 玻璃主题:透明,壁纸全幅透出
         body_l = QVBoxLayout(body)
         body_l.setContentsMargins(0, 0, 0, 0)
         body_l.setSpacing(0)
@@ -138,7 +179,13 @@ class MainWindow(QMainWindow):
         # 页面栈(add/edit 由 go() 动态创建入栈)
         self.stack = QStackedWidget()
         body_l.addWidget(self.stack, 1)
-        body_l.addWidget(self._build_run_bar())
+        self._bar_wrap = QWidget()
+        self._bar_wrap.setObjectName("glassBarWrap")   # 玻璃主题:透明
+        self._bar_wrap_lay = QHBoxLayout(self._bar_wrap)
+        self._bar_wrap_lay.setContentsMargins(0, 0, 0, 0)
+        self._bar_wrap_lay.addWidget(self._build_run_bar())
+        body_l.addWidget(self._bar_wrap)
+        self._apply_bar_float()
 
         self.home_page = HomePage(self)
         self.pages = {
@@ -147,13 +194,42 @@ class MainWindow(QMainWindow):
             "help": HelpPage(self),
             "settings": SettingsPage(self),
         }
+        # 玻璃主题:页面根本体透明(否则全局 QWidget 底色遮死壁纸)
+        for page in self.pages.values():
+            page.setObjectName("glassPage")
         for w in self.pages.values():
             self.stack.addWidget(w)
 
-    def _build_sidebar(self):
-        """侧栏:logo + 标题、顶部导航、底部(管理员状态/帮助/设置)。"""
+    def _apply_bar_float(self):
+        """液态玻璃:运行条离边悬浮(iOS 26 控制层浮在内容上)+ 大软投影;其他贴边。"""
         t = self._theme()
-        sidebar = QFrame()
+        glass = bool(t.get("wallpaper"))
+        m = (14, 2, 14, 12) if glass else (0, 0, 0, 0)
+        self._bar_wrap_lay.setContentsMargins(*m)
+        bar = self.run_bar
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QGraphicsDropShadowEffect
+        if glass:
+            eff = getattr(bar, "_shadow", None)
+            if eff is None:
+                eff = QGraphicsDropShadowEffect(bar)
+                bar._shadow = eff
+                bar.setGraphicsEffect(eff)
+            eff.setBlurRadius(30)
+            eff.setOffset(0, 8)
+            eff.setColor(QColor(40, 24, 70, 60))
+        elif getattr(bar, "_shadow", None) is not None:
+            bar.setGraphicsEffect(None)
+            bar._shadow = None
+
+    def _build_sidebar(self):
+        """侧栏:logo + 标题、顶部导航(mono 序号)、底部(管理员徽标/帮助/设置)。"""
+        t = self._theme()
+        try:
+            from ui_qt.glass import GlassCard
+            sidebar = GlassCard(self.settings, radius=0)   # 液态玻璃:磨砂侧栏
+        except Exception:
+            sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(212)
         sl = QVBoxLayout(sidebar)
@@ -162,10 +238,13 @@ class MainWindow(QMainWindow):
 
         # —— 顶部 logo + 标题 ——
         logo_row = QWidget()
+        # 透明底:避免全局 QWidget 背景色在侧栏卡底上盖出一块色差
+        logo_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        logo_row.setStyleSheet("background: transparent;")
         ll = QHBoxLayout(logo_row)
         ll.setContentsMargins(8, 0, 0, 0)
         ll.setSpacing(10)
-        pixmap = self._load_logo_pixmap(40)
+        pixmap = self._load_logo_pixmap(36)
         if pixmap is not None:
             logo_lbl = QLabel()
             logo_lbl.setPixmap(pixmap)
@@ -173,8 +252,8 @@ class MainWindow(QMainWindow):
             ll.addWidget(logo_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         else:
             accent_bar = QFrame()
-            accent_bar.setFixedSize(6, 44)
-            accent_bar.setStyleSheet("background:%s;border-radius:3px;" % t["accent"])
+            accent_bar.setFixedSize(6, 40)
+            accent_bar.setStyleSheet("background:%s;border-radius:2px;" % t["accent"])
             ll.addWidget(accent_bar)
         box = QWidget()
         bl = QVBoxLayout(box)
@@ -182,41 +261,52 @@ class MainWindow(QMainWindow):
         bl.setSpacing(0)
         title = QLabel("一键长草")
         title.setFont(theme.font(self.settings, 16, True))
-        scale = theme.FONT_SCALES.get(self.settings.get("font_size", "中"), 1.0)
         sub = QLabel("SERIAL RUNNER")
-        sub.setFont(QFont("Consolas", max(8, int(round(8 * scale)))))
+        sub.setFont(theme.font_display(self.settings, 8, tracking=1.8))
         sub.setStyleSheet("color:%s;" % t["sub"])
         bl.addWidget(title)
         bl.addWidget(sub)
         ll.addWidget(box)
         ll.addStretch(1)
         sl.addWidget(logo_row)
-        sl.addSpacing(14)
+        sl.addSpacing(16)
 
-        # —— 顶部导航 ——
+        # —— 顶部导航(mono 序号标签) ——
         self._nav_buttons = {}
-        self._add_nav(sl, "home", "主页", "▶")
-        self._add_nav(sl, "first_run", "部署向导", "★")
+        self._add_nav(sl, "home", "主页", "01")
+        self._add_nav(sl, "first_run", "部署向导", "02")
         sl.addStretch(1)
 
-        # —— 底部:管理员状态 / 使用帮助 / 设置 ——
+        # —— 底部:管理员状态徽标 / 使用帮助 / 设置 ——
+        admin_row = QWidget()
+        admin_row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        admin_row.setStyleSheet("background: transparent;")
+        al = QHBoxLayout(admin_row)
+        al.setContentsMargins(8, 0, 0, 0)
+        al.setSpacing(0)
         self._admin_lbl = QLabel()
-        sl.addWidget(self._admin_lbl)
+        self._admin_lbl.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        al.addWidget(self._admin_lbl)
+        al.addStretch(1)
+        sl.addWidget(admin_row)
+        sl.addSpacing(6)
         line = QFrame()
         line.setFixedHeight(1)
         line.setStyleSheet("background:%s;margin-left:8px;margin-right:8px;" % t["line"])
         sl.addWidget(line)
         sl.addSpacing(4)
-        self._add_nav(sl, "help", "使用帮助", "?")
-        self._add_nav(sl, "settings", "设置", "⚙")
+        self._add_nav(sl, "help", "使用帮助", "")
+        self._add_nav(sl, "settings", "设置", "")
         self._refresh_admin_label()
         return sidebar
 
     def _add_nav(self, layout, key, label, icon):
-        btn = QPushButton("  %s   %s" % (icon, label))
+        """icon 传 mono 序号("01")为顶部导航;传空串为底部纯文本导航。"""
+        text = ("  %s   %s" % (icon, label)) if icon else ("      %s" % label)
+        btn = QPushButton(text)
         btn.setProperty("class", "nav")
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setFont(theme.font(self.settings, 12))
+        btn.setFont(theme.font_display(self.settings, 12))
         btn.setFlat(True)
         btn.clicked.connect(lambda _=False, k=key: self.go(k))
         self._nav_buttons[key] = btn
@@ -238,17 +328,23 @@ class MainWindow(QMainWindow):
         self._admin_lbl.setText("● 管理员模式" if admin else "● 非管理员")
         self._admin_lbl.setFont(theme.font(self.settings, 9))
         self._admin_lbl.setStyleSheet(
-            "color:%s;padding-left:20px;padding-top:8px;padding-bottom:4px;"
-            % (t["ok"] if admin else t["warn"]))
+            "QLabel { background:%s; color:%s; border-radius:9px; padding:3px 10px; }"
+            % (t["ok_soft"] if admin else t["warn_soft"],
+               t["ok"] if admin else t["warn"]))
 
-    # ================= 底部全局运行条 =================
+    # ================= 底部全局运行条(主页隐藏,由主卡接管;其余页面显示) =================
     def _build_run_bar(self):
         t = self._theme()
-        bar = QFrame()
+        try:
+            from ui_qt.glass import GlassPanel
+            bar = GlassPanel(self.settings)   # 液态玻璃:浮动胶囊玻璃条
+        except Exception:
+            bar = QFrame()
         bar.setObjectName("runbar")
-        bar.setFixedHeight(72)
+        bar.setFixedHeight(64)
+        self.run_bar = bar
         bl = QHBoxLayout(bar)
-        bl.setContentsMargins(18, 7, 16, 7)
+        bl.setContentsMargins(18, 8, 16, 8)
         bl.setSpacing(8)
 
         self.global_state_dot = QLabel("●")
@@ -266,12 +362,12 @@ class MainWindow(QMainWindow):
 
         # 运行用时(每秒刷新)
         self.run_elapsed_lbl = QLabel("用时 00:00")
-        self.run_elapsed_lbl.setFont(theme.font(self.settings, 9))
+        self.run_elapsed_lbl.setFont(theme.mono_font(self.settings, 9))
         self.run_elapsed_lbl.setStyleSheet("color:%s;" % t["sub"])
         bl.addWidget(self.run_elapsed_lbl)
 
         self.global_progress = QProgressBar()
-        self.global_progress.setFixedWidth(120)
+        self.global_progress.setFixedWidth(140)
         self.global_progress.setRange(0, 1)
         self.global_progress.setValue(0)
         self.global_progress.setTextVisible(False)
@@ -279,18 +375,18 @@ class MainWindow(QMainWindow):
 
         self.global_start_btn = QPushButton("▶ 开始运行")
         self.global_start_btn.setProperty("class", "accent")
-        self.global_start_btn.setFont(theme.font(self.settings, 12, True))
+        self.global_start_btn.setFont(theme.font(self.settings, 11, True))
         self.global_start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.global_start_btn.setFixedSize(148, 50)
+        self.global_start_btn.setFixedSize(128, 40)
         # lambda:避免 clicked(bool) 的 checked 落进 start_run 的 scheduled 形参
         self.global_start_btn.clicked.connect(lambda: self.start_run())
         bl.addWidget(self.global_start_btn)
 
-        self.global_stop_btn = QPushButton("■ 结束运行")
+        self.global_stop_btn = QPushButton("■ 结束")
         self.global_stop_btn.setProperty("class", "danger")
-        self.global_stop_btn.setFont(theme.font(self.settings, 12, True))
+        self.global_stop_btn.setFont(theme.font(self.settings, 11, True))
         self.global_stop_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.global_stop_btn.setFixedSize(148, 50)
+        self.global_stop_btn.setFixedSize(96, 40)
         self.global_stop_btn.clicked.connect(self.stop_run)
         bl.addWidget(self.global_stop_btn)
 
@@ -452,6 +548,78 @@ class MainWindow(QMainWindow):
         self.global_stop_btn.setEnabled(can_stop)
         self._refresh_card_controls()
         self._update_global_run_bar()
+        self._update_tray()
+
+    # ================= 系统托盘 =================
+    def _build_tray(self):
+        """托盘图标 + 右键菜单(显示/开始/停止/下次定时/退出)。"""
+        self._tray = QSystemTrayIcon(QIcon(APP_ICON_PNG), self)
+        menu = QMenu(self)   # 挂父对象并留引用:防菜单被回收导致右键失效
+        self._tray_menu = menu
+        self._tray_act_show = menu.addAction("显示主窗口")
+        self._tray_act_show.triggered.connect(self.show_main_window)
+        menu.addSeparator()
+        self._tray_act_start = menu.addAction("▶ 开始运行")
+        self._tray_act_start.triggered.connect(self._tray_start_run)
+        self._tray_act_stop = menu.addAction("■ 停止运行")
+        self._tray_act_stop.triggered.connect(self.stop_run)
+        menu.addSeparator()
+        self._tray_act_next = menu.addAction("定时任务未启用")
+        self._tray_act_next.setEnabled(False)
+        menu.addSeparator()
+        self._tray_act_quit = menu.addAction("退出")
+        self._tray_act_quit.triggered.connect(self._quit_from_tray)
+        self._tray.setContextMenu(menu)
+        self._tray.activated.connect(self._on_tray_activated)
+        self._update_tray()
+        self._tray.show()
+
+    def _on_tray_activated(self, reason):
+        """双击/单击托盘图标唤出主窗口。"""
+        if reason in (QSystemTrayIcon.ActivationReason.DoubleClick,
+                      QSystemTrayIcon.ActivationReason.Trigger):
+            self.show_main_window()
+
+    def _tray_start_run(self):
+        """从托盘开始运行:先把主窗口带回前台,再走正常启动链路。"""
+        self.show_main_window()
+        self.start_run()
+
+    def _quit_from_tray(self):
+        """托盘「退出」:置强制退出位后走完整 closeEvent 清理。"""
+        self._force_quit = True
+        self.close()
+
+    def show_main_window(self):
+        """把主窗口带回前台(最小化还原/隐藏重现/置顶激活)。"""
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _update_tray(self):
+        """同步托盘菜单状态与提示文字(refresh_run_buttons/schedule_resync 调用)。"""
+        if getattr(self, "_tray", None) is None:
+            return
+        busy = self.controller.running or self.controller.preflight_busy
+        state = self.controller.run_state.get("state")
+        self._tray_act_start.setEnabled(not busy)
+        self._tray_act_stop.setEnabled(
+            self.controller.running and state != "stopping")
+        if self._sched_next is not None:
+            self._tray_act_next.setText(
+                "下次定时：%s" % self._sched_next.strftime("%m-%d %H:%M"))
+        elif bool(self.settings.get("schedule_enabled", False)):
+            self._tray_act_next.setText("定时任务：未勾选任何游戏或时刻无效")
+        else:
+            self._tray_act_next.setText("定时任务未启用")
+        if self.controller.running:
+            tip = "一键长草助手 · 任务运行中"
+        elif self._sched_next is not None:
+            tip = "一键长草助手 · 下次定时 %s" % self._sched_next.strftime("%m-%d %H:%M")
+        else:
+            tip = "一键长草助手"
+        self._tray.setToolTip(tip)
 
     # ================= 定时任务 =================
     def schedule_resync(self):
@@ -462,7 +630,37 @@ class MainWindow(QMainWindow):
                 cfg["time"], datetime.datetime.now())
         else:
             self._sched_next = None
+        self._apply_schedule_power(cfg)
         self._update_global_run_bar()   # 空闲条上的「下次定时」提示
+        self._update_tray()             # 托盘菜单的「下次定时」与提示文字
+        home = getattr(self, "home_page", None)   # __init__ 早期主页尚未创建
+        if home is not None:
+            home.refresh_status()       # 主页「下次定时」徽标同步,避免与设置页不一致
+
+    def _apply_schedule_power(self, cfg):
+        """按定时设置安排电源行为:唤醒计时器 + 可选的防自动睡眠(power_ctrl)。
+
+        - 唤醒计时器指到下次触发时刻:睡眠/休眠中的电脑到点自动唤醒
+          (需电源计划「允许使用唤醒计时器」;设置失败时写日志提示改用防睡眠)。
+        - 「阻止自动睡眠」开启:等待期间电脑不自动睡(显示器仍会正常关闭)。
+        """
+        if cfg["enabled"] and self._sched_next is not None:
+            ok, msg = power_ctrl.arm_wake_timer(self._sched_next)
+            if not ok:
+                self.append_log("[定时] 唤醒计时器未生效：%s。若电脑睡眠则到点不会"
+                                "自动唤醒，建议保持勾选「阻止自动睡眠」。" % msg,
+                                level="warn")
+        else:
+            power_ctrl.cancel_wake_timer()
+        want = bool(cfg["enabled"] and cfg["keep_awake"])
+        if want and not self._sched_awake_held:
+            power_ctrl.hold_awake()
+            self._sched_awake_held = True
+            self.append_log("[定时] 等待定时期间：阻止系统睡眠（显示器不受影响，"
+                            "照常按电源计划熄灭）。")
+        elif not want and self._sched_awake_held:
+            power_ctrl.release_awake()
+            self._sched_awake_held = False
 
     def _sched_tick(self):
         """每秒检查:到点则触发一次定时流程(弹倒计时确认框)。"""
@@ -476,11 +674,21 @@ class MainWindow(QMainWindow):
         self._sched_next = (schedule_core.next_daily_occurrence(cfg["time"], now)
                             if cfg["enabled"] else None)
         self._fire_scheduled(cfg)
+        self._apply_schedule_power(cfg)   # 唤醒计时器/防睡眠跟进到明天
+        # 「下次定时」已变(含跳过本次的情形):立即同步运行条、托盘与主页徽标
+        self._update_global_run_bar()
+        self._update_tray()
+        self.home_page.refresh_status()
 
     def _fire_scheduled(self, cfg):
         if self.controller.running or self.controller.preflight_busy:
             self.append_log("[定时] %s 到点，但任务正在运行，本次定时执行已跳过。"
                             % cfg["time_text"], level="warn")
+            return
+        if power_ctrl.is_session_locked():
+            self.append_log("[定时] %s 到点，但电脑处于锁屏状态：锁屏下脚本无法"
+                            "截屏和模拟鼠标，本次已跳过。定时挂机请保持不锁屏"
+                            "（显示器可以关闭）。" % cfg["time_text"], level="warn")
             return
         active = [p for p in self.plugins if p.get("enabled", True)]
         if not active:
@@ -489,7 +697,8 @@ class MainWindow(QMainWindow):
             return
         # 确认框:点「立即运行」或倒计时归零 → 开跑;点「跳过」/Esc → 放弃本次
         try:
-            if self.isMinimized():
+            if not self.isVisible() or self.isMinimized():
+                # 窗口可能正隐藏在托盘里:先带回来,确认框才看得见
                 self.showNormal()
             self.activateWindow()
             names = [p.get("name", "未命名") for p in active]
@@ -524,6 +733,7 @@ class MainWindow(QMainWindow):
             else:
                 page.open_for(plugin if isinstance(plugin, dict) else {})
             self.current_view = name
+            self.run_bar.setVisible(True)
             self._highlight_nav()
             self.stack.setCurrentWidget(page)
             self.refresh_run_buttons()
@@ -534,15 +744,23 @@ class MainWindow(QMainWindow):
         if w is None:
             return
         self.current_view = name
+        # 主页的运行控制由「运行中枢」主卡接管,隐藏全局运行条
+        self.run_bar.setVisible(name != "home")
         if name != "home":
             # 离开主页时退出专注模式(旧 go 语义)
             try:
                 self.home_page.set_log_focus(False)
             except Exception:
                 pass
-        if name in ("first_run", "settings"):
+        if name in ("first_run", "settings", "help"):
             try:
                 w.refresh()
+            except Exception:
+                pass
+        elif name == "home":
+            # 主页徽标(含「下次定时」)按需重刷,保证与设置页/托盘一致
+            try:
+                self.home_page.refresh_status()
             except Exception:
                 pass
         self._highlight_nav()
@@ -602,6 +820,19 @@ class MainWindow(QMainWindow):
         p["enabled"] = not bool(p.get("enabled", True))
         glue.save_plugin(p)
         self.home_page.refresh_status()
+
+    def set_all_plugins_enabled(self, enabled: bool):
+        """主页「全选 / 全部取消」:批量设置所有游戏的启用状态并逐个落盘。"""
+        if self.controller.running or self.controller.preflight_busy:
+            return
+        changed = False
+        for p in self.plugins:
+            if bool(p.get("enabled", True)) != enabled:
+                p["enabled"] = enabled
+                glue.save_plugin(p)
+                changed = True
+        if changed:
+            self.home_page.refresh_status()
 
     def toggle_parallel(self, p):
         """主页卡片「⇉」快捷开关:切换并行状态并保存。"""
@@ -670,16 +901,13 @@ class MainWindow(QMainWindow):
 
     # ================= 主题 / 设置 =================
     def _theme(self):
-        name = self.settings.get("theme", theme.DEFAULT_THEME)
-        return theme.THEMES.get(name, theme.THEMES[theme.DEFAULT_THEME])
+        return theme.current(self.settings)
 
     def _apply_qss(self):
         app = QApplication.instance()
         if app is None:
             return
-        name = self.settings.get("theme", theme.DEFAULT_THEME)
-        if name not in theme.THEMES:
-            name = theme.DEFAULT_THEME
+        name = theme.resolve(self.settings)
         app.setStyleSheet(theme.qss(name, self.settings))
         # 全局默认字体用 QFont 设置而非 QSS,避免覆盖各页面 setFont 的自定义字号
         app.setFont(theme.font(self.settings, 11))
@@ -687,10 +915,17 @@ class MainWindow(QMainWindow):
     def apply_theme_and_rebuild(self):
         """设置页切换主题/字体后调用:重刷全局样式与配色相关控件。"""
         self._apply_qss()
+        self._apply_bar_float()
         self._refresh_admin_label()
         self._refresh_shell_fonts()
         try:
             self.home_page.log_panel.render_store()
+        except Exception:
+            pass
+        try:
+            # 工具栏按钮/标签的字体与配色跟随主题和字号档(此前从未被调用,
+            # 专注按钮也因此一直是系统默认样式)
+            self.home_page.log_panel.refresh_toolbar()
         except Exception:
             pass
         self._render_home()
@@ -700,21 +935,17 @@ class MainWindow(QMainWindow):
         self.save_settings_soon()
 
     def _refresh_shell_fonts(self):
-        """字号档位变化后,重设外壳各固定控件的字体。"""
+        """字号档位/主题变化后,重设外壳各固定控件的字体与配色。"""
         t = self._theme()
-        scale = theme.FONT_SCALES.get(self.settings.get("font_size", "中"), 1.0)
         for btn in self._nav_buttons.values():
-            btn.setFont(theme.font(self.settings, 12))
-        self._admin_lbl.setFont(theme.font(self.settings, 9))
-        self._admin_lbl.setStyleSheet(
-            "color:%s;padding-left:20px;padding-top:8px;padding-bottom:4px;"
-            % (t["ok"] if runner_core.is_admin() else t["warn"]))
+            btn.setFont(theme.font_display(self.settings, 12))
+        self._refresh_admin_label()
         self.global_state_dot.setFont(theme.font(self.settings, 11))
         self.global_run_title.setFont(theme.font(self.settings, 10, True))
         self.global_run_detail.setFont(theme.font(self.settings, 9))
-        self.run_elapsed_lbl.setFont(theme.font(self.settings, 9))
-        self.global_start_btn.setFont(theme.font(self.settings, 12, True))
-        self.global_stop_btn.setFont(theme.font(self.settings, 12, True))
+        self.run_elapsed_lbl.setFont(theme.mono_font(self.settings, 9))
+        self.global_start_btn.setFont(theme.font(self.settings, 11, True))
+        self.global_stop_btn.setFont(theme.font(self.settings, 11, True))
         for lbl in (self.global_run_detail, self.run_elapsed_lbl):
             lbl.setStyleSheet("color:%s;" % t["sub"])
         self.global_progress.setStyleSheet("")
@@ -774,6 +1005,21 @@ class MainWindow(QMainWindow):
             self._schedule_window_save()
 
     def closeEvent(self, event):
+        # 托盘模式(设置「关闭主窗口时=最小化到托盘」,默认开):
+        # 点 X 只隐藏窗口,助手与定时任务继续运行;真正退出走托盘菜单「退出」
+        if (not self._force_quit and getattr(self, "_tray", None) is not None
+                and bool(self.settings.get("close_to_tray", True))):
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                try:
+                    self._tray.showMessage(
+                        "一键长草助手", "已最小化到托盘；右键托盘图标可显示主窗口、"
+                        "开始运行或退出。", QSystemTrayIcon.Information, 3000)
+                except Exception:
+                    pass
+            return
         if self.controller.running:
             answer = QMessageBox.question(
                 self, "退出确认", "任务仍在运行，确定退出吗？",
@@ -781,9 +1027,16 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
+                self._force_quit = False   # 取消退出,还原托盘语义
                 return
         # 运行被中断时若切换过分辨率,这里兜底恢复(正常路径由 RunController finally 恢复)
         display_ctrl.restore_if_needed()
+        # 退出后不再需要定时唤醒/防睡眠/显示器保持(唤醒计时器随句柄关闭失效)
+        power_ctrl.cancel_wake_timer()
+        if self._sched_awake_held:
+            self._sched_awake_held = False
+            power_ctrl.release_awake()
+        power_ctrl.release_display()   # 运行中强退时归还(正常路径由 _finish_run 归还)
         # flush 防抖中的保存
         self._window_save_timer.stop()
         self._settings_save_timer.stop()
@@ -833,9 +1086,24 @@ def main(argv=None) -> int:
     argv = list(sys.argv if argv is None else argv)
     smoke = "--smoke" in argv
     _set_app_user_model_id()
+    settings = glue.load_settings()
     app = QApplication(argv)
+    # 滚轮防误改:鼠标扫过未点选的下拉/数字/时间控件时不改值,改为滚动页面
+    widgets.install_wheel_guard(app)
+    # 单实例锁(--smoke 冒烟跳过):受设置 single_instance 控制(默认开)。
+    # 已有实例在跑时,连接动作会唤醒它的窗口,本进程直接退出。
+    lock_server = None
+    if not smoke and bool(settings.get("single_instance", True)):
+        lock_server = _single_instance_server()
+        if lock_server is None:
+            return 0
     app.setWindowIcon(QIcon(APP_ICON_PNG))
     win = MainWindow()
+    if lock_server is not None:
+        def _on_new_connection():
+            lock_server.nextPendingConnection()
+            win.show_main_window()
+        lock_server.newConnection.connect(_on_new_connection)
     win.show()
     if smoke:
         # 离屏自检:切 6 页 + 灌 3 条日志 + 处理一轮事件后退出
