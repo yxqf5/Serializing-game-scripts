@@ -355,12 +355,11 @@ class HomePage(QWidget):
         body_l.setContentsMargins(0, 0, 0, 4)
         body_l.setSpacing(0)
         self._body_lay = body_l
-        try:
-            from ui_qt.glass import GlassCard
-            self._queue_card = GlassCard(home._settings())   # 液态玻璃:材质自绘
-        except Exception:
-            self._queue_card = QFrame()
+        from ui_qt.glass import GlassCard
+        self._queue_card = GlassCard(self._settings())   # 液态玻璃:材质自绘
         self._queue_card.setObjectName("queueCard")
+        self._queue_shadow = QGraphicsDropShadowEffect(self)
+        self._queue_card.setGraphicsEffect(self._queue_shadow)
         self._cards_layout = QVBoxLayout(self._queue_card)
         self._cards_layout.setContentsMargins(0, 0, 0, 0)
         self._cards_layout.setSpacing(0)
@@ -376,13 +375,23 @@ class HomePage(QWidget):
         """投影随主题:玻璃=rdev 式大软投影(0 12 40 rgba(0,0,0,.25)),其余极轻。"""
         t = theme.current(self._settings())
         if t.get("wallpaper"):
-            self.hero_shadow.setBlurRadius(36)
-            self.hero_shadow.setOffset(0, 10)
-            self.hero_shadow.setColor(QColor(40, 24, 70, 70))
+            self.hero_shadow.setBlurRadius(40)
+            self.hero_shadow.setOffset(0, 12)
+            self.hero_shadow.setColor(QColor(0, 0, 0, 64))
         else:
             self.hero_shadow.setBlurRadius(14)
             self.hero_shadow.setOffset(0, 2)
             self.hero_shadow.setColor(QColor(0, 0, 0, 38))
+        qs = getattr(self, "_queue_shadow", None)
+        if qs is not None:
+            if t.get("wallpaper"):
+                qs.setBlurRadius(40)
+                qs.setOffset(0, 12)
+                qs.setColor(QColor(0, 0, 0, 64))
+            else:
+                qs.setBlurRadius(14)
+                qs.setOffset(0, 2)
+                qs.setColor(QColor(0, 0, 0, 38))
 
     def refresh_status(self) -> None:
         """汇总勾选任务的自检状态,渲染为主卡徽标行(旧 _refresh_home_status)。"""
