@@ -1,7 +1,316 @@
-# CHANGELOG · 修改记录
+## 2026-09-17 · 功能:主题系统扩容——复刻旧版四主题与旧版 UI + 新增「液态玻璃」(v2 真玻璃质感)
 
-> 面向后续接手的 AI / 开发者。每次改动后追加一节,便于快速定位"这个功能是为什么加的、怎么改的"。
-> 涉及原理与结构速览见 `AI_HANDOFF.md`。
+背景:Qt 版此前只有「纸上工作台/夜间游戏台」双模式;tkinter 版的四套主题(橙黑/绝区零/英伦/极简)在重设计时被合并迁走。用户要求复刻旧四主题,并新增苹果最新「液态玻璃」。第一版玻璃(浅色底+半透明卡)被否定——“不像”,重做为 v2。
+
+### 复刻四主题
+
+- 色板逐项取自旧版 `游戏助手.pyw` THEMES 原文(bg/panel/line/fg/sub/accent/on_accent/log_bg/log_fg/ok/warn/err/log_gold/log_blue),再按新体系补齐派生键(accent_hover/各 *_soft 徽标底/hover_bg/dim_bg/log_bar 等);极简沿用旧版浅色日志区,其余保持深色终端;圆角统一 2px。
+- LEGACY_THEME_MAP 清空:旧四名回归正式主题,老 settings 的「橙黑」等取值直接命中复刻主题。
+
+### 液态玻璃 v9(multi-agent 评审后按计划对齐 rdev/liquid-glass-react)
+
+三个并行 agent 交叉评审(现状代码审查 / rdev 源码研究 / 实拍视觉对比)定位出差距根因,按 docs/superpowers/plans/2026-09-19-liquid-glass-parity.md 执行 7 个任务:
+
+- **Task 1 壁纸全幅可见**:玻璃主题下 glassBody/glassBarWrap/glassPane/glassHead/glassScroll/glassPage/QStackedWidget/QSplitter/QScrollArea 及其子控件全部透明(theme.py 覆盖块)——此前壁纸被中间容器的不透明底色遮死,主内容区是纯白底。
+- **Task 2 队列卡 NameError 修复**:home_page.py 引用了不存在的 `home` 变量,NameError 被 try/except 吞掉,主页最大卡面从未接入玻璃;现接入 GlassCard + QGraphicsDropShadowEffect(中性黑 rgba(0,0,0,64))。
+- **Task 3 壁纸结构**:亮天空 + 深紫地平线剪影带(y≈0.31-0.41,两层)横穿头卡底缘/队列卡顶缘 + 下景雾化——折射有了高对比内容可弯折(rdev card.png 的栈桥剪影结构)。
+- **Task 4 material v2(rdev standard 等价)**:_blur 改双程 ping-pong(真模糊,3.5→10px 等效);margin 只作模糊出血(修复含 margin 采样图被压扁导致的背景错位);**全域线性斜坡位移**(rdev standard 贴图 R255→0/B255→0 的线性 ramp,负 scale → 采样坐标向中心收敛 = 均匀放大透镜,替换掉自研的边缘环带位移);RGB 三通道位移错位色散(0/0.5/1.0);saturate 1.4、去 brighten(rdev 无 brightness 项);+单测 tests/test_glass_material.py 3 项。
+- **Task 5 棱边/投影/角标**:rdev 式双层高光环(1.5px screen + 1px overlay)+ 顶缘内发光带 + 底缘内暗线 + 外缘暗细线;玻璃模式下头卡四角角标改白(原蓝色误读为选中框);运行条投影改中性黑;侧栏右缘落影(_apply_sidebar_shadow)。
+- **Task 6 设置页假玻璃统一**:secCard 接入 GlassCard(玻璃模式跳过 QSS 重刷)。
+- **Task 7 端到端**:提权关旧 exe → 重打包 → 启动新 exe 验收。全量 **264 项**测试通过(261 基线 + 3 玻璃材质新增)。
+
+为什么以前差距大(复盘结论):壁纸被遮、队列卡未接入、材质不透明且采样的是苍白壁纸、模糊只有 2px 级、位移设计与 rdev 相反——五个问题叠加,任何单点调参都无法掩盖。
+
+---
+
+
+## 2026-09-17 · 修复:日志面板三处问题(专注按钮样式/工具栏溢出/视图 600 行静默裁剪)
+
+背景:用户截图要求审查日志框。代码+截图对照发现三处问题。
+
+### 问题与修复
+
+- **「□ 专注」按钮样式不一致(实锤 bug)**:它构造时是裸 `QPushButton`(系统浅色样式),而其他工具按钮走 `_tool_button` 套深色幽灵样式;唯一会补样式的 `refresh_toolbar()` 全工程**从未被调用**(死代码)。修复:构造时改走 `_tool_button`;并把 `refresh_toolbar()` 接进 `apply_theme_and_rebuild`(附带修复切字号档后工具栏字体不刷新的隐性 bug)
+- **工具栏溢出**:一行不换行布局里「自动保存到 logs\YYYY-MM-DD.md」长标签 + 6 个按钮,窄窗口(默认宽 1060)或大字号时最右侧按钮会被挤出可视区且无法点击。修复:保存/行数两个标签 `setMinimumWidth(0)` + `SizePolicy.Ignored`(窗口变窄先裁标签不裁按钮),保存文案缩短为「自动保存 logs\YYYY-MM-DD.md」
+- **视图 600 行静默裁剪**:`setMaximumBlockCount(600)` 导致多任务长跑时早期结果区被悄悄挤出视图,行数标签的丢弃提示只反映 store 的 1 万行上限。修复:视图上限提到 **2000**,行数标签加 tooltip 说明「界面最多保留最近 2000 行;复制/导出为全量」
+- 测试:上限断言改用 `glue.LOG_VIEW_LINES` 常量;新增 3 项(专注按钮幽灵样式/标签可收缩/refresh_toolbar 接线后样式正确);全量 **261 项通过**
+
+---
+
+## 2026-09-16 · 修复:脚本失败常驻不退拖死队列(终末地卡 3 小时)+ 等待兜底机制
+
+背景:05:00 定时队列跑到第 5 个任务「MaaEnd · 终末地」时,Endfield 冷启动 37 秒窗口尚未建立,MaaEnd 搜窗 0 个报「任务启动失败」后 GUI 常驻不退、不重试;助手 helper 等待**无任何超时**,串行队列从 05:36 空转到 08:40(用户手动关掉 MaaEnd 才收尾),游戏挂机 3 小时。
+
+### 根因(三路并行取证:日志时间线 / 引擎机制 / 插件与 MaaEnd 本体日志互证)
+
+1. `pre_delay_sec=30` 太短:Endfield 冷启动窗口建立慢,MaaEnd 启动即搜窗失败,失败后不重试也不退出
+2. `runner_core._wait_until_all_gone` 是无界 `while True`,唯一出口是目标进程消失——游戏由前置程序拉起、脚本死了无人关它 → 无限等待
+3. 插件失败关键词 `任务启动异常` 与 MaaEnd 实际文案 `任务启动失败` 不匹配,失败证据全程没被识别
+
+### 修复
+
+- **`runner_core.py` 等待兜底**(helper/game 两模式通用):
+  - `_wait_until_all_gone` 增加返回值契约 `"gone"/"stopped"/"timeout"/"failed"`,新增 `timeout_min`(单任务等待上限)与 `abort_on_pending`+`watcher`(日志失败证据)参数;旧调用(无新参)行为不变
+  - 新增 `DEFAULT_MAX_RUN_MIN=120` 与 `Runner._max_run_min(p)`(任务配置 `max_run_min` 覆盖,支持小数):超时即视为脚本异常,`_handle_wait_anomaly` 杀掉残留助手与游戏(**含 `/t` 进程树**),队列继续
+  - 任务配置 `abort_on_pending: true` 时,日志出现失败证据立即收尾,不等脚本退出;**未开启的任务(如 MAA 的瞬时 SubTaskError)行为与旧版完全一致**
+  - 状态语义:超时/失败收尾时若日志给不出结论 → 按未完成;但日志已有完成证据(如收尾任务失效没退出)不冤枉
+  - `_kill` 加 `/t` 树杀,taskkill 非零返回码如实提示「未在运行」,不再假报已关闭
+- **`log_watcher.py`** 新增 `has_pending_evidence()`:等待期间快速判定失败证据
+- **插件/预设修复**(5_明日方舟终末地.json + catalog 的 maaend_gui 预设):`pre_delay_sec` 30→90(冷启动窗口);失败关键词改为 `任务启动失败`/`任务启动异常`/`未找到窗口`;开启 `abort_on_pending`
+- **预设白名单补齐**:`preset_catalog.build_plugin` 与 `add_page` 导入覆盖清单加入 `daily_done/daily_pending/stamina_patterns`、`abort_on_pending`,新装用户直接拿到修复后的配置
+- 新增 `tests/test_runner_watchdog.py` 15 项(超时收尾/失败证据收尾/未开启不误杀/秒退兜底关游戏/完成证据不冤枉/返回值契约);全量 **258 项通过**
+
+---
+
+## 2026-09-16 · 修复:「下次定时」三处显示不同步 + 滚轮扫过控件误改值
+
+背景:用户反馈 ①主页徽标与设置页角标显示的下次定时时刻对不上;②鼠标滚轮扫过设置页的时间/数字/下拉控件时,不需要点选就悄悄改了值(全页面通病)。
+
+### 根因与修复
+
+- **显示不同步**:`_sched_next` 变化(改设置/到点推进明天)时只同步了顶部运行条与托盘;主页徽标仅在各插件操作后重渲,`go("home")` 不刷新 → 主页停留在旧时刻。修复:`schedule_resync()` 与 `_sched_tick` 收尾各加一行 `home_page.refresh_status()`(`schedule_resync` 在 `__init__` 早期被调,主页尚未创建,须 `getattr` 守卫),另在 `go("home")` 时也重刷兜底。设置页角标本就随 `refresh()` 读 `_sched_next`,无需改
+- **滚轮误改**:Qt 把滚轮事件派发给鼠标所指控件,`QComboBox/QAbstractSpinBox`(含 QSpinBox/QTimeEdit)悬停即改值。新增全局 `widgets.WheelFocusGuard`(经 `app.installEventFilter` 装 QApplication):控件无焦点时滚轮转发给父级(外层滚动区域照常滚屏),有焦点时放行正常步进。`main()` 里安装一次,对全部页面与对话框生效
+- 新增 6 项回归测试(徽标同步×2 + 滚轮防护×4);全量 **243 项通过**,重新打包部署
+
+---
+
+## 2026-09-15 · 新功能:邮件通知——任务跑完自动把完成汇总发到邮箱(零费用)
+
+背景:用户希望任务队列跑完后收到一条简短完成情况通知,人不在电脑前也能知道挂机结果;要求不引入任何付费第三方服务。
+
+### 方案与改动
+
+- **免费原理**:QQ/163 邮箱官方自带 SMTP 发信服务,用「授权码」登录(非登录密码),标准库 `smtplib` 直发,**零新依赖、零费用**;手机端装QQ邮箱APP或微信开「QQ邮箱提醒」公众号即可实时推送
+- **新增 `notify_core.py`**(模式同 schedule_core,纯标准库):`notify_config()` 归一化读取 `notify_*` 设置键;`build_summary_mail()` 纯函数生成主题+正文(文案复用 runner_core `_log_daily_summary` 的 ✅/❌/⚠ 风格,含结论行与运行时段);`send_email()` 按 465→SMTP_SSL / 587→STARTTLS 自动选择,15 秒超时,SMTP 错误转中文提示(**SMTPException 是 OSError 子类,except 顺序必须在其前**);`notify_run_finished()` daemon 线程异步发送、失败只写日志不影响收尾;`send_test_email()` 供设置页测试
+- **`ui_qt/run_controller.py` `_finish_run()`**:在 `save_run_log()` **之前**调用通知(之后 `_run_started_at` 被置空);数据用现成的 `_run_tasks`(task_status)与 `run_state["result"]`;用户手动停止的一轮也发(正文标注「用户手动停止」)
+- **`ui_qt/settings_page.py`**:锚点导航插入「07 邮件通知」分区(通用顺延为 08):启用开关/邮箱类型下拉(QQ/163/自定义,预设商自动填服务器端口)/登录邮箱/授权码(密码框)/收件邮箱(留空=发给自己)+「发送测试邮件」按钮;发送线程经 `notify_logged` Signal(Queued)桥回主线程写日志面板(`append_log` 直接碰控件,不能跨线程直调)
+- **`build_exe_qt.bat`** 语法检查清单补 `notify_core.py`(spec 靠 import 图自动收集,无需改)
+- 新增 `tests/test_notify_core.py` 16 项(配置归一化/汇总文案/假 SMTP 打桩,不真发网络);全量 **236 项通过**,已重新打包;部署收尾时助手正在运行、exe/DLL 被占用无法覆盖,关闭助手后运行 `_deploy_update.bat`(一次性脚本,用完可删)即完成
+
+---
+
+## 2026-09-15 深夜 · 修复:任务结束的熄屏日志没写进 md(只在界面闪过)
+
+背景:用户核查日志发现,当天 5 条运行记录全部只有开跑的「运行期间保持屏幕常亮」,没有任何「任务结束:屏幕常亮已解除/已主动熄屏」——熄屏判定形同不可查。
+
+### 根因与修复
+
+- `_finish_run` 里熄屏判定与日志入队发生在 `save_run_log()` **之后**:`_enqueue_log` 要等下个 33ms 排水周期才进保存缓冲,而 md 已在判定前落盘 → 熄屏结论只进了界面面板,且界面日志在下次开跑时被清空,记录永久丢失
+- 修复:熄屏判定移到 `save_run_log()` 之前;日志行**直接 append 进 `_run_log_buffer`**(md 来源)同时 `_enqueue_log`(界面);文案构造抽为纯函数 `build_display_release_message(idle, blanked, timeout)`(主动熄屏/有人操作/从不熄屏告警/未知四种分支)
+- 新增 4 分支文案测试;全量 **220 项通过**,重新打包部署
+
+---
+
+## 2026-09-15 · 单实例锁改为可配置:设置 → 通用「仅允许同时运行一个助手」(默认开)
+
+背景:单实例锁自 09-15 起无条件生效;用户要求做成设置选项。
+
+### 改动
+
+- **`ui_qt/app.py` `main()`**:启动早期 `glue.load_settings()` 读设置,仅当 `single_instance` 为 True(默认,缺省即开)才获取单实例锁;关闭时重复启动就是真正的多实例。`--smoke` 冒烟仍无条件跳过锁
+- **`ui_qt/settings_page.py`**:锚点导航新增「07 通用」分区,内含「仅允许同时运行一个助手」Switch(默认开)+ 说明文字(重复启动只唤醒已有窗口、防止抢鼠标/重复跑队列、**重启助手后生效**);refresh() 同步控件与主题配色
+- 帮助页「小提示」补多开说明
+- 新增 1 项设置页开关测试;全量 **217 项通过**,重新打包部署;实弹验证:运行中二次启动 exe,进程数保持 1,设置默认值生效
+
+---
+
+## 2026-09-15 · 熄屏全程可观测:电源计划熄屏超时读取 + 生命周期日志
+
+背景:用户希望"通过日志判断脚本到底会不会影响显示屏正常熄灭"。此前只有主动熄屏动作有日志,保持常亮的开始/解除都是静默的。
+
+### 改动
+
+- **`power_ctrl.video_idle_timeout_sec()`**:读取当前电源计划「在此时间后关闭显示」的交流超时秒数(0=从不)。实现为解析 `powercfg /q SCHEME_CURRENT SUB_VIDEO VIDEOIDLE` 输出,按「交流电源设置索引/AC Power Setting Index」标签行精确匹配(输出里的最小/最大/增量也是 0x 行,不能取第一个);中文系统输出为 GBK,须按 GBK 解码(纯 ASCII 的 hex 虽不受影响,但中文标签会)。非 Windows/解析失败返回 None
+- **`ui_qt/run_controller.py`**:任务开始时记录「运行期间保持屏幕常亮…结束后约 5 分钟内自动熄屏」;`_finish_run` 里熄屏判定**全程写日志**——主动熄屏(无操作≥5分钟)或未触发(刚检测到操作 X 秒)都输出,后者附上电源计划的自动熄屏超时;电源计划为「从不关闭显示器」时明确告警
+- **`ui_qt/app.py`**:`_apply_schedule_power` 首次持有防睡眠时记录「等待定时期间:阻止系统睡眠(显示器不受影响,照常熄灭)」
+- 新增 1 项测试(本机应读到 300 秒);全量 **216 项通过**,重新打包部署
+
+### 现场排查记录(2026-09-15 00:40 powercfg /requests)
+
+助手空闲等待定时时段:SYSTEM 持有者 = 助手(防睡眠,设计行为)+ **RustDesk.exe**;**DISPLAY 持有者 = RustDesk.exe**——远程桌面软件 RustDesk 在挡熄屏,若其常驻持有,屏幕会一直亮,与助手无关。用户需自行检查 RustDesk 设置(或用完退出)。
+
+---
+
+## 2026-09-14 · 新增 game_resolution:开跑前同步原神游戏内分辨率,根治「游戏把桌面顶回非 16:9」
+
+背景:原神把分辨率顶回 2560×1600 的行为一天内搞挂了两轮(11:59 中午轮、19:48 手动轮,BetterGI 报「游戏窗口分辨率不是 16:9」直接罢工)。查明原神是 Unity 游戏,窗口分辨率存注册表 `HKCU\Software\miHoYo\原神` 的 `Screenmanager Resolution Width/Height_h*` 键(国际服 COGNOSPHERE 键兜底),启动按它设置显示模式、退出写回实际值——里面存了原生 1600 时,助手切好的 1440 桌面会被顶回去。
+
+### 改动
+
+- **新模块 `game_resolution.py`**(模式同 display_ctrl 的"切换-还原"):
+  - `sync(w, h, game_running=False)`:开跑前把注册表宽高暂改为运行分辨率,原值记入 `game_resolution_state.json`;游戏在跑/找不到键/已一致时不动(一致时顺带清残留记录);只写宽高两个值,全屏/窗口偏好不动
+  - `restore_original(original, synced_wh=…)`:结束后还原原值——**手动玩原神仍可用原生分辨率**;若游戏退出时自行写了别的值则尊重游戏不再还原
+  - 非 Windows / 无 winreg 全部降级为空操作
+- **`ui_qt/run_controller.py` 接线**:display 切换完成后对原神注册表做同步(游戏进程 YuanShen/GenshinImpact 在跑时跳过);finally 里与分辨率恢复一起还原原值,任何异常路径不阻塞 `__DONE__`
+- 设置页「运行时分辨率」分区说明补充该行为;build 脚本语法检查补 game_resolution
+- 已在真注册表实弹验证:写入 1920×1080 → 还原 2560×1440 → 残留清零;全量 **215 项测试通过**(新增 6 项编排逻辑测试),重新打包部署
+
+### 注意
+
+- 挂机期间原神以 16:9 运行是 BetterGI 类脚本的硬性要求;还原机制保证平时手动玩不受影响
+- 若手动玩时游戏内改过分辨率,下次挂机会再次暂改并还原,行为闭环
+- **2026-09-15 00:19 实弹回归通过**:伪造 1600 故障前前提下完整跑通一轮(游戏 8 分 11 秒,4/4 任务),BetterGI 日志零分辨率错误、窗口全程 2560×1440 未被顶回;注册表/桌面还原到位、无残留状态文件。当日领奖检查报「今日奖励已领取」属预期(前一天 20:02 已领,服务器日 04:00 才重置)
+
+---
+
+## 2026-09-14 · 双开事故修复:单实例锁(打包版与源码版互斥)
+
+背景:用户凌晨设好 05:00 定时并启动打包版 exe,但当天上午 09:58 又自己跑了一轮——排查发现**源码版 `游戏助手Qt.pyw`(python 进程)从更早前就一直常驻**,它启动时缓存的还是旧设置「每天 09:58 定时」,到点照常弹倒计时并自动开跑;且该进程非管理员,March7th/MaaEnd 启动报 `WinError 740 请求的操作需要提升`,MaaEnd 的前置 Endfield.exe(游戏本体)被 explorer 代理拉起后主脚本启动失败,**游戏没人关**一直挂到下午。也就是说当时两个助手并存:打包版跑 05:00 那轮,源码版跑 09:58 那轮,各自为政。
+
+### 改动
+
+- **`ui_qt/app.py` 单实例锁**:`_single_instance_server()` 用 QLocalServer/QLocalSocket(命名管道)实现——新实例启动时先连接 `SINGLE_INSTANCE_KEY`:连得上说明已有实例(打包版或源码版),发 `show` 消息让旧实例把主窗口带到前台,然后自己退出;连不上则 `removeServer` 清理崩溃残留后 `listen` 成为唯一实例。主窗口侧 `newConnection → show_main_window()`。**打包版与源码版共用同一 key**,彻底杜绝双开抢鼠标/重复跑队列;`--smoke` 冒烟跳过锁,不干扰正在运行的正式实例
+- 新增测试 `_single_instance_server` 两次获取(独立测试 key,不依赖本机是否有正式实例在跑);全量 **209 项通过**,重新打包部署
+
+### 处置记录
+
+- 结束了常驻的源码版 python 进程(其内存中的旧 09:58 定时不会再触发)
+- 打包版 exe 当晨消失无崩溃事件(Event Log 近 6 小时无 Id 1000/1002),判断为被手动退出
+- 当天 09:58 那轮由源码版引发:MAA/绝区零重复跑完(无害),原神两轮均报「未领取」待查(BetterGI 侧问题),终末地因非管理员启动失败
+
+---
+
+## 2026-09-14 · 整夜亮屏修复:运行期屏幕常亮 + 结束后无操作主动关屏 + MAA 兜底关模拟器
+
+背景:05:00 定时一条龙 06:15 跑完后屏幕一直亮到用户起床,担心烧屏。
+
+### 排查结论
+
+- 电源计划「在此时间后关闭显示」= 300 秒(并非从不);
+- `MuMuNxMain.exe`(模拟器)05:28 随 MAA 启动,MAA 自己退出但**模拟器一直没关**——模拟器持有「保持显示器点亮」请求,顶掉系统空闲关屏 → 屏幕从任务开始常亮到用户醒来。`powercfg /requests` 抓取时模拟器已被手动关掉(DISPLAY 显示"无";助手自身只持 SYSTEM 请求,从不持 DISPLAY,不是亮屏原因);PowerToys Awake 处于关闭状态,排除。
+
+### 改动
+
+- **`power_ctrl.py`**:新增 `hold_display`/`release_display`(ES_DISPLAY_REQUIRED,任务运行期保持屏幕常亮供脚本截屏)、`input_idle_seconds`(GetLastInputInfo,含模拟输入)、`turn_display_off`(广播 SC_MONITORPOWER,不依赖空闲关屏超时,任何键鼠输入即亮)。**注意 SetThreadExecutionState 是整值覆盖而非按位叠加**:系统保持/显示器保持两个计数器必须合并成一次调用(新增测试锁定该语义)
+- **`ui_qt/run_controller.py`**:`begin_run` 持有显示器常亮;`_finish_run` 归还后,若 ≥300 秒无键鼠输入则主动关屏并写日志(人在电脑前不关)——即使模拟器等残留进程顶住空闲关屏也能关掉
+- **`plugins/4_明日方舟.json`**:`game_processes` 填入 `MuMuPlayer.exe`/`MuMuNxMain.exe`/`MuMuVMMHeadless.exe`——helper 模式等 MAA 退出后由 runner 兜底击杀残留模拟器(根因消除;preflight 对其在跑仅警告,定时运行自动通过)
+- `ui_qt/app.py` closeEvent 归还 display 计数;帮助页/设置页「显示器仍会正常关闭」文案改为实际情况(运行期常亮、结束后约 5 分钟无操作自动关屏)
+
+### 测试
+
+- 新增 4 项:显示器计数往返、系统+显示器标志合并语义(SetThreadExecutionState 返回旧值观测)、输入空闲秒数类型、关屏降级路径(真机不实际关屏)。全量 **208 项通过**;重新打包部署
+
+---
+
+## 2026-09-14 · Code Review 修复:定时设置接线缺失 / 运行线程兜底 / 分辨率恢复保护
+
+背景:对 09-12/09-13 两天的 Qt UI + 电源/托盘改动做全面 review,发现 4 个确认 bug,全部修复并补回归测试。
+
+### 修复
+
+- **`ui_qt/settings_page.py`**:`_sched_time`(QTimeEdit)/`_sched_count`(QSpinBox)此前**没有连接任何信号**——界面上改"每天几点""倒计时秒数"不会写回 settings、不会重算下次触发,重开设置页还会被 refresh() 静默还原(测试只直接驱动 settings dict,没测控件接线,所以漏网)。现接上 `timeChanged`/`valueChanged` → `_on_sched_changed`(refresh 期间由 `_loading` 守卫,程序化 setTime/setValue 不写回)
+- **`ui_qt/run_controller.py`**:`begin_run` 的 worker 线程原来只把 `runner.run_all` 放进 try/finally——若 `display_ctrl` 切换或 `Runner(...)` 构造抛异常,线程静默死亡、`__DONE__` 永不入队 → 主窗口永久卡「运行中」且防睡眠不归还。现整个函数体纳入 try/finally,**任何异常路径都保证恢复分辨率并入队 `__DONE__`**。另:已在目标分辨率时(apply_for_run 返回「当前已是 …,无需切换」)按普通日志输出,不再打误导性的「[警告]…(脚本可能无法运行)」
+- **`display_ctrl.py`**:`apply_for_run` 遇到残留 state 且恢复失败时,原实现继续往下走会用「当前(错误)分辨率」覆盖 state 文件、或在已处于目标分辨率时 `_clear_state()` 直接清掉记录——「下次启动将重试」落空,原始分辨率永久丢失。现恢复失败时**保留原 state 不覆盖不清除**(本次切换照常进行,运行结束/下次启动仍会尝试恢复到原始分辨率)
+
+### 加固
+
+- `ui_qt/log_panel.py:_theme()` 改走 `theme.current()`,旧主题名(橙黑等)经 LEGACY_THEME_MAP 迁移,与全局主题一致
+- `ui_qt/widgets.py SegmentedControl`:去掉 `clicked → changed` 连接,只留 `buttonToggled`——此前点一次触发两次 changed(保存+界面重建跑两遍);点已选中项现在静默
+- `ui_qt/app.py`:托盘菜单挂父对象并留引用(`QMenu(self)` + `self._tray_menu`),防回收;`_sched_tick` 到点触发后立即 `_update_global_run_bar()`/`_update_tray()`,「跳过本次」后托盘「下次定时」不再停留旧值
+
+### 测试
+
+- 新增 3 项:`test_settings_schedule_controls_write_back`(设置页时间/倒计时改动写回 + `_sched_next` 重算,防接线再次脱落)、`test_apply_restore_failure_keeps_pending_on_noop/on_switch`(恢复失败时 state 文件不被清除/覆盖)
+- 全量 **204 项通过**;`--smoke` 离屏冒烟通过
+
+---
+
+## 2026-09-13 · 系统托盘 + 关闭行为设置:点 X 默认最小化到托盘,防误关(设置项 close_to_tray)
+
+背景:用户反馈两个问题——①常驻占用大不大(实测源码运行空闲 CPU ≈ 0.2% 单核、内存 ≈ 66MB,9 线程);②窗口形态太容易顺手点 X 关掉,而定时任务/挂机流程依赖助手常驻。方案:加系统托盘 + 「关闭主窗口时」设置。
+
+### 改动
+
+- **`ui_qt/app.py` 新增托盘**:`_build_tray()` 建 `QSystemTrayIcon`(图标 app.png)+ 右键菜单(显示主窗口/▶开始/■停止/下次定时时间(禁用态信息项)/退出);双击或单击图标唤出主窗口(`show_main_window`:最小化还原/隐藏重现/置顶激活);`_update_tray()` 在 `refresh_run_buttons`(每次状态变化)与 `schedule_resync` 里同步菜单可用态、下次定时文字、tooltip(空闲/运行中/下次定时)
+- **关闭行为**:`closeEvent` 重构——`close_to_tray` 为 True(默认)时点 X = `event.ignore()+hide()`,首次弹一次托盘气泡提示;托盘菜单「退出」→ `_quit_from_tray()` 置 `_force_quit=True` 再 `close()`,走完整清理链(分辨率恢复/唤醒计时器取消/防睡眠归还/设置落盘)。运行中点 X(托盘模式)不弹确认(运行继续);真正退出且运行中仍弹「任务仍在运行」确认,取消则还原托盘语义(`_force_quit` 复位)
+- **`_fire_scheduled`**:`not isVisible() or isMinimized()` 都 `showNormal()`——窗口藏在托盘时到点自动带回前台,倒计时确认框才看得见
+- **`ui_qt/settings_page.py`** 外观区新增「关闭主窗口时」下拉(最小化到托盘[默认]/退出程序,`currentData` 存 bool);帮助页、使用说明.txt 补「托盘与后台运行(防误关)」说明
+- Qt quitOnLastWindowClosed 默认行为下,`hide()` 后主窗口不算"最后窗口关闭",事件循环继续 → 标准托盘常驻模式
+
+### 验证
+
+- `run_tests.py` 201 项全过(新增 3 项:托盘创建/托盘隐藏替代退出/强制退出走完整清理);`--smoke` 冒烟通过
+- 已重新打包 onedir 并 robocopy 部署到 `一键长草助手Qt\`
+
+---
+
+## 2026-09-13 · 定时任务 × 睡眠/锁屏:唤醒计时器 + 防自动睡眠 + 锁屏检测跳过(新模块 power_ctrl)
+
+背景:用户指出睡眠(待机)/锁屏下定时任务不可用——睡眠时进程挂起、定时器根本不触发;锁屏时机器在跑、确认框也会弹,但游戏脚本要**截屏 + 模拟键鼠**,锁屏的安全桌面上做不到,且 Windows 没有正规接口自动解锁。锁屏无解,只能检测到就跳过并指引;睡眠可解,方案如下。
+
+### 新增/改动
+
+- **新模块 `power_ctrl.py`(模式同 display_ctrl,ctypes 不可用时全降级)**:
+  - `arm_wake_timer(when)` / `cancel_wake_timer()`:SetWaitableTimer(fResume=TRUE) 把系统**唤醒计时器**指到下次定时时刻,睡眠/休眠中的电脑到点自动唤醒(与任务计划程序「唤醒计算机」同机制);设置前先 AdjustTokenPrivileges 启用 SeShutdownPrivilege。**前提**:电源计划「允许使用唤醒计时器」(台式机插电默认允许,笔记本电池常禁用)
+  - `hold_awake()` / `release_awake()` / `awake_hold_count()`:SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED) 防自动睡眠,内部计数器可多处叠加(定时等待 + 任务运行),显示器不受影响照常关闭。**注意线程相关,须在长存线程(主线程)调用**
+  - `is_session_locked()`:OpenInputDesktop 打不开输入桌面 = 锁屏/安全桌面
+- **`schedule_core.py`**:新增 `schedule_keep_awake` 设置键(默认 True)与 `DEFAULT_KEEP_AWAKE`,`schedule_config` 归一化输出 `keep_awake`
+- **`ui_qt/app.py` 定时任务接线**:`_apply_schedule_power(cfg)` 在 resync/到点后统一安排电源(启用→设唤醒计时器+按开关持有防睡眠,禁用→全部撤销;唤醒计时器设置失败写日志提示改用防睡眠);`_fire_scheduled` 到点先查 `is_session_locked()`,锁屏→跳过本次并写日志(含「保持不锁屏,显示器可以关」指引);closeEvent 撤销唤醒计时器与防睡眠
+- **`ui_qt/run_controller.py`**:begin_run 时 `hold_awake()`、_finish_run 时 `release_awake()`——**任务运行期间系统不会空闲睡眠**(手动/定时都生效),与定时等待的持有叠加
+- **`ui_qt/settings_page.py`** 定时任务区新增「等待定时期间阻止电脑自动睡眠」Switch + 分区描述补充睡眠/锁屏说明;帮助页、使用说明.txt 同步更新指引(不锁屏:别按 Win+L、别把屏幕保护设成恢复时显示登录屏幕)
+- `build_exe_qt.bat` 语法检查补上 schedule_core/display_ctrl/power_ctrl
+
+### 验证
+
+- 真机(miniconda3,非管理员 shell):`arm_wake_timer(now+30min)` 返回成功、`cancel_wake_timer` 正常;`is_session_locked()` 正常返回;防睡眠计数器 hold/release 正确
+- `run_tests.py` 198 项全过(新增 `tests/test_power_ctrl.py` 6 项 + schedule_core keep_awake 1 项)
+- `--smoke` 离屏冒烟通过;已按新 onedir 流程重新打包并 robocopy 部署到 `一键长草助手Qt\`(_internal 内含 ffi*.dll);删除了根目录遗留的旧版单文件 `一键长草助手Qt.exe`(onedir 模式下已不可用)
+
+---
+
+## 2026-09-12 · 向导收起式卡片 + 真实游戏图标 + 帮助页排版化
+
+用户反馈三点:①主页头像要真实游戏图标;②帮助页纯文字不美观;③部署向导每项太挤、字糊在一起,应极简+可展开详情。
+
+### 部署向导(wizard_page.py 重构展示层,逻辑零改动)
+
+- 每款游戏从「标题+检查项+按钮全堆一张卡」改为**收起式卡片**:头部一行 = 游戏图标 + 名称(展示字体) + 状态徽标(就绪/待配置/待设置路径/未导入) + 展开箭头,行高按内容比例留足呼吸;点击头部展开/收起详情(检查项/一键配置等按钮/结果回显)
+- 检查项的说明文字从同行挤排改为**缩进独立一行**,不再糊在一起
+- 会话内记忆展开状态;导入/一键配置/重新检测/浏览完成后**自动展开**对应卡片让用户看到结果;未导入的卡默认展开(导入按钮可见)
+- `_panel_card` 内边距/间距对齐设置页分区卡(16/14/8)
+
+### 真实游戏图标
+
+- 新增 `widgets.exe_icon(path)`:QFileIconProvider 读助手 exe 内嵌图标(MAA/BetterGI/March7th 等图标自带游戏识别度),进程内缓存,失败回退首字色块
+- 主页队列行与向导卡片统一接入;不联网、不把版权图片放进仓库/exe
+
+### 帮助页(help_page.py 重写)
+
+- 纯文字墙改为 **HTML 富文本排版**:森林绿章节标题、缩进列表、路径/命令等宽、官方链接可点击(setOpenExternalLinks),内容与旧版逐条对齐
+- 主题切换由 refresh() 重刷(配色/字体/链接色全部随主题)
+
+### 验证
+
+- `run_tests.py` 198 项全过;离屏渲染核查:向导收起态(紧凑行+徽标+箭头)、帮助页深浅双主题、主页头像回退链
+
+---
+
+## 2026-09-12 · UI 精致度打磨:内置 Space Grotesk + 富行头像 + 自适应分栏 + 修主题切换残留
+
+背景:用户反馈落地版「不够优雅美观」;拷问式访谈确认方向——保留技术极简基因,把执行工艺拉满(不改设计语言,不推倒重来)。
+
+### 字体
+
+- 内置 Space Grotesk 三个字重(OFL 协议,assets/fonts 共约 350KB,Qt spec 已加入 datas 随 exe 分发,附 OFL.txt)
+- 启动时 `theme.load_bundled_fonts()` 加载;新增 `theme.font_display()`(families 回退链:Space Grotesk → 用户字体)——序号 01-06、SERIAL RUNNER、RUN LOG、游戏名里的拉丁/数字获得几何字体气质,中文零影响
+- 应用位置:侧栏导航/副标题、页面标题、运行中枢大字与主 CTA、行序号与游戏名、设置分区标题、RUN LOG 标签(带字距)
+
+### 主页
+
+- **富行**:每行加 34px 游戏首字色块头像(按游戏名哈希从 8 色低饱和色板取色,同名恒定),行高加大,视觉识别度显著提升
+- **分栏自适应**:首次打开(无 home_log_ratio 记录)时队列区按内容高度分配、日志占剩余大头,中部大空白消失;拖动后仍按旧逻辑记忆占比
+- 主卡加极轻投影(blur 14 / y2 / α38)拉开层次;主 CTA 加大(48px 高、展示字体)
+- 修:徽标行容器背景在主卡上形成灰带(WA_StyledBackground 透明底)
+
+### 修主题切换残留
+
+- 根因:设置分区卡、帮助页文本框等控件的内联配色在页面构造时写死,切主题后不刷新
+- 修复:设置页 `_styled_sections` 在 refresh() 重刷分区卡描边/底色/描述色;帮助页新增 refresh();`go()` 对 help 也调 refresh
+- 离屏验证:深→浅切换后设置页全部卡片正确变浅色,无残留
+
+### 验证
+
+- `run_tests.py` 190 项全过;深/浅双主题 + 切换序列离屏渲染核查通过
 
 ---
 
