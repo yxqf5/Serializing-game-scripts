@@ -186,6 +186,7 @@ class MainWindow(QMainWindow):
         self._bar_wrap_lay.addWidget(self._build_run_bar())
         body_l.addWidget(self._bar_wrap)
         self._apply_bar_float()
+        self._apply_sidebar_shadow()
 
         self.home_page = HomePage(self)
         self.pages = {
@@ -217,10 +218,31 @@ class MainWindow(QMainWindow):
                 bar.setGraphicsEffect(eff)
             eff.setBlurRadius(30)
             eff.setOffset(0, 8)
-            eff.setColor(QColor(40, 24, 70, 60))
+            eff.setColor(QColor(0, 0, 0, 64))
         elif getattr(bar, "_shadow", None) is not None:
             bar.setGraphicsEffect(None)
             bar._shadow = None
+
+    def _apply_sidebar_shadow(self):
+        """玻璃主题:侧栏右缘落影(浮于壁纸之上);其他主题无。"""
+        sidebar = getattr(self, "_sidebar", None)
+        if sidebar is None:
+            return
+        from PySide6.QtGui import QColor
+        from PySide6.QtWidgets import QGraphicsDropShadowEffect
+        t = self._theme()
+        if t.get("wallpaper"):
+            eff = getattr(sidebar, "_shadow", None)
+            if eff is None:
+                eff = QGraphicsDropShadowEffect(sidebar)
+                sidebar._shadow = eff
+                sidebar.setGraphicsEffect(eff)
+            eff.setBlurRadius(24)
+            eff.setOffset(6, 0)
+            eff.setColor(QColor(60, 40, 90, 40))
+        elif getattr(sidebar, "_shadow", None) is not None:
+            sidebar.setGraphicsEffect(None)
+            sidebar._shadow = None
 
     def _build_sidebar(self):
         """侧栏:logo + 标题、顶部导航(mono 序号)、底部(管理员徽标/帮助/设置)。"""
@@ -232,6 +254,7 @@ class MainWindow(QMainWindow):
             sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         sidebar.setFixedWidth(212)
+        self._sidebar = sidebar
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(12, 24, 12, 14)
         sl.setSpacing(2)
@@ -916,6 +939,7 @@ class MainWindow(QMainWindow):
         """设置页切换主题/字体后调用:重刷全局样式与配色相关控件。"""
         self._apply_qss()
         self._apply_bar_float()
+        self._apply_sidebar_shadow()
         self._refresh_admin_label()
         self._refresh_shell_fonts()
         try:

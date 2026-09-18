@@ -270,7 +270,7 @@ class GlassCanvas(QWidget):
         p.end()
 
 
-def _paint_glass(widget, p, radius, tint_alpha=26, gloss=True):
+def _paint_glass(widget, p, radius, tint_alpha=30, gloss=True):
     """把 material() 画到 widget:圆角裁剪 + 轻白染 + 顶部高光 + 高光棱边。"""
     from ui_qt import theme
     t = theme.current(widget._settings)
@@ -289,23 +289,45 @@ def _paint_glass(widget, p, radius, tint_alpha=26, gloss=True):
     p.fillRect(widget.rect(), QColor(255, 255, 255, tint_alpha))
     if gloss:
         g = QLinearGradient(0, 0, 0, widget.height())
-        g.setColorAt(0.0, QColor(255, 255, 255, 64))
+        g.setColorAt(0.0, QColor(255, 255, 255, 90))
         g.setColorAt(0.30, QColor(255, 255, 255, 0))
         g.setColorAt(0.85, QColor(255, 255, 255, 0))
         g.setColorAt(1.0, QColor(255, 255, 255, 40))
         p.fillRect(widget.rect(), g)
     p.restore()
-    # 高光棱边:左上受光最亮,右下弱反光 + 外缘暖灰细线
+    # 高光棱边(rdev 复刻):1.5px 渐变环 + 1px 亮环(双层叠加)
+    # + 顶缘内发光带 + 底缘内暗线 + 外缘暗细线
     if rad > 0:
-        rim = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 235))
-        rim.setColorAt(0.45, QColor(255, 255, 255, 90))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 170))
-        p.setPen(QPen(QBrush(rim), 1.4))
+        rim1 = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        rim1.setColorAt(0.0, QColor(255, 255, 255, 150))
+        rim1.setColorAt(0.5, QColor(255, 255, 255, 55))
+        rim1.setColorAt(1.0, QColor(255, 255, 255, 120))
+        p.setPen(QPen(QBrush(rim1), 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(rect.adjusted(0.7, 0.7, -0.7, -0.7),
+        p.drawRoundedRect(rect.adjusted(0.75, 0.75, -0.75, -0.75),
                           max(0.0, rad - 1), max(0.0, rad - 1))
-        p.setPen(QPen(QColor(110, 88, 140, 55), 1))
+        rim2 = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        rim2.setColorAt(0.0, QColor(255, 255, 255, 210))
+        rim2.setColorAt(0.5, QColor(255, 255, 255, 70))
+        rim2.setColorAt(1.0, QColor(255, 255, 255, 150))
+        p.setPen(QPen(QBrush(rim2), 1.0))
+        p.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4),
+                          max(0.0, rad - 0.6), max(0.0, rad - 0.6))
+        top = QLinearGradient(0, 0, 0, 6)
+        top.setColorAt(0.0, QColor(255, 255, 255, 130))
+        top.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(top))
+        p.setClipPath(path)
+        p.drawRect(QRectF(rect.left(), rect.top(), rect.width(), 6))
+        bot = QLinearGradient(0, rect.bottom() - 5, 0, rect.bottom())
+        bot.setColorAt(0.0, QColor(0, 0, 0, 0))
+        bot.setColorAt(1.0, QColor(40, 20, 60, 46))
+        p.setBrush(QBrush(bot))
+        p.drawRect(QRectF(rect.left(), rect.bottom() - 5, rect.width(), 5))
+        p.setClipping(False)
+        p.setPen(QPen(QColor(60, 40, 90, 50), 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(rect, rad, rad)
     else:
         # 方角卡(侧栏):右缘发丝高光分隔线
