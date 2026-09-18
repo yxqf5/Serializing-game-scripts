@@ -119,16 +119,22 @@ MINI_QSS = ("qlineargradient(x1:0,y1:0,x2:1,y2:1,"
 # ================= 玻璃材质(模糊+饱和+边缘位移折射+色散) =================
 
 def _blur(pm, radius_px):
-    """平滑缩放近似高斯模糊(下采样再上采样)。"""
+    """两次下采样-上采样 ping-pong,近似高斯(比单程盒式平滑得多)。"""
     if radius_px < 2:
         return pm
-    f = max(2, int(round(radius_px / 2.5)))
+    f = max(2, int(round(radius_px / 3)))
     small = pm.scaled(max(1, pm.width() // f), max(1, pm.height() // f),
                       Qt.AspectRatioMode.IgnoreAspectRatio,
                       Qt.TransformationMode.SmoothTransformation)
-    return small.scaled(pm.width(), pm.height(),
+    mid = small.scaled(pm.width(), pm.height(),
+                       Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation)
+    small2 = mid.scaled(max(1, pm.width() // f), max(1, pm.height() // f),
                         Qt.AspectRatioMode.IgnoreAspectRatio,
                         Qt.TransformationMode.SmoothTransformation)
+    return small2.scaled(pm.width(), pm.height(),
+                         Qt.AspectRatioMode.IgnoreAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
 
 
 def _qimage_to_np(img):
@@ -167,17 +173,18 @@ def _bilinear(img, X, Y):
             c01 * (1 - fx) * fy + c11 * fx * fy)
 
 
-def material(widget, radius, blur_px=12.0, saturate=1.30, brighten=0.08,
-             band_frac=0.14, strength_frac=0.15):
+def material(widget, radius, blur_px=10.0, saturate=1.4, magnify=0.5, aberration=0.12):
     """面板后方的液态玻璃材质 → QPixmap(物理像素,已设 DPR)。
 
-    链路对照 rdev/liquid-glass-react:
-    1. 采样面板后方壁纸(向外扩 margin,供边缘位移取样);
-    2. 模糊(backdrop blur)+ 提饱和 + 提亮(玻璃比背景亮而艳);
-    3. 仅边缘环带做位移采样(圆角矩形 SDF 距离场,内向采样=边缘放大弯折
-       外部内容)+ RGB 三通道错位色散;中心保持干净;
-    4. 半分辨率计算(材质本身模糊,观感无损),按几何缓存。
-    无 numpy 时跳过位移,退化为模糊+饱和玻璃。
+    rdev/liquid-glass-react standard 模式等价(源码逆向结论):
+    1. 采样面板足迹(含模糊出血 margin);
+    2. blur(~10px 等效)+ saturate(140%)——玻璃比背景更亮更艳靠这两步,
+       不叠任何白色;
+    3. 全域线性斜坡位移(rdev standard 贴图 R255→0/B255→0 的线性 ramp,
+       负 scale → 采样坐标向中心收敛 = 均匀放大透镜,边缘因 clamp 弯折;
+       贴图的"边缘掩码"在原库中实际失效,位移作用于全域);
+    4. RGB 三通道位移量错位 ±aberration 产生色散;
+    5. 半分辨率计算 + 按几何缓存;无 numpy 时退化为纯模糊玻璃。
     """
     win = widget.window()
     dpr = widget.devicePixelRatioF()
@@ -185,7 +192,7 @@ def material(widget, radius, blur_px=12.0, saturate=1.30, brighten=0.08,
     # 材质是模糊的:位置按 8px 网格吸附,滚动/微动不至于每像素重算
     gx = origin.x() // 8 * 8
     gy = origin.y() // 8 * 8
-    key = ("mat", gx, gy, widget.width(), widget.height(), round(dpr, 2))
+    key = ("mat", gx, gy, widget.width(), widget.height(), round(dpr, 2), int(radius))
     pm = getattr(widget, "_glass_mat", None)
     if pm is not None and getattr(widget, "_glass_mat_key", None) == key:
         return pm
@@ -193,67 +200,48 @@ def material(widget, radius, blur_px=12.0, saturate=1.30, brighten=0.08,
     scale = dpr * 0.5                     # 半分辨率(玻璃是模糊的)
     w = max(4, int(widget.width() * scale))
     h = max(4, int(widget.height() * scale))
-    margin = max(12.0, min(widget.width(), widget.height()) * 0.30)
     src = wallpaper(win.size(), dpr)
 
-    # 1) 采样区域(物理像素,含 margin)
-    ex = margin * dpr
-    sr = (QRectF(origin.x() * dpr - ex, origin.y() * dpr - ex,
-                 widget.width() * dpr + 2 * ex, widget.height() * dpr + 2 * ex)
+    # 1) 足迹采样 + 模糊出血 margin(margin 只为模糊边缘不发黑)
+    m = int(blur_px * dpr * 0.5) + 2
+    sr = (QRectF(origin.x() * dpr - m, origin.y() * dpr - m,
+                 widget.width() * dpr + 2 * m, widget.height() * dpr + 2 * m)
           .intersected(QRectF(src.rect()))
           .adjusted(0.5, 0.5, -0.5, -0.5).toAlignedRect().intersected(src.rect()))
-    region = src.copy(sr)
-    # 2) 模糊 + 饱和 + 提亮
-    region = _blur(region, blur_px * dpr * 0.5)
+    region = _blur(src.copy(sr), blur_px * dpr * 0.5)
     arr = None
     if _np is not None:
         arr = _qimage_to_np(region.toImage())
         lum = (arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114)[..., None]
         arr = lum + (arr - lum) * saturate
-        arr = arr + (255.0 - arr) * brighten
         arr[..., 3] = 255.0
 
+    mo = int(m * scale)
     out = QPixmap.fromImage(_np_to_qimage(arr)) if arr is not None else region
-    out = out.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+    out = out.scaled(w + 2 * mo, h + 2 * mo,
+                     Qt.AspectRatioMode.IgnoreAspectRatio,
                      Qt.TransformationMode.SmoothTransformation)
+    out = out.copy(mo, mo, w, h)          # 裁出足迹:位移在足迹内采样并 clamp
 
-    # 3) 边缘环带位移 + 色散(numpy)
+    # 2) 全域线性透镜位移 + 三通道色散(numpy)
     if _np is not None and w >= 16 and h >= 16:
         img = _qimage_to_np(out.toImage())
         hh, ww = img.shape[:2]
-        r = min(radius * scale, min(ww, hh) / 2 - 1)
-        # 圆角矩形 SDF(内正):iq 公式 sd = len(max(q,0)) + min(max(qx,qy),0) - r
         ys, xs = _np.mgrid[0:hh, 0:ww].astype(_np.float32)
-        qx = _np.abs(xs - ww / 2) - (ww / 2 - r)
-        qy = _np.abs(ys - hh / 2) - (hh / 2 - r)
-        ax, ay = _np.maximum(qx, 0), _np.maximum(qy, 0)
-        sd = _np.sqrt(ax * ax + ay * ay) + _np.minimum(_np.maximum(qx, qy), 0) - r
-        dist = -sd                                  # 边距(内正,边界为 0)
-        band = _np.clip(min(ww, hh) * band_frac, 8, 44)
-        f = _np.clip(1 - dist / band, 0, 1) ** 1.5  # 环带强度(边缘 1 → 内 0)
-        # 内向法线 = 距离场梯度的反方向(数值梯度)
-        gy, gx = _np.gradient(_np.where(dist > -band * 2, dist, 0.0))
-        gn = _np.sqrt(gx * gx + gy * gy) + 1e-6
-        nx, ny = gx / gn, gy / gn                   # 远离边界(向内)
-        strength = _np.clip(min(ww, hh) * strength_frac, 10, 30)
-        ca = strength * 0.08                        # 色散:三通道错位
-        base_x = xs[..., None]
-        base_y = ys[..., None]
-        fx_ = (f * nx)[..., None]
-        fy_ = (f * ny)[..., None]
-        # 采样坐标:边缘向外(负法线)——把面板外的壁纸压进棱边,外缘放大弯折
-        # 外部内容(rdev 负 scale 的 feDisplacementMap 观感);中心保持干净。
-        rch = _bilinear(img, base_x - fx_ * (strength + ca), base_y - fy_ * (strength + ca))[..., 0]
-        gch = _bilinear(img, base_x - fx_ * strength, base_y - fy_ * strength)[..., 1]
-        bch = _bilinear(img, base_x - fx_ * (strength - ca), base_y - fy_ * (strength - ca))[..., 2]
-        img[..., 0], img[..., 1], img[..., 2] = rch, gch, bch
-        # 环带轻微模糊,柔化色散接缝与采样条痕(rdev: feGaussianBlur 0.3-0.5)
-        edge = (f > 0.02)
-        if edge.any():
-            soft = _blur(QPixmap.fromImage(_np_to_qimage(img)), 2.2 * scale)
-            soft_np = _qimage_to_np(soft.toImage())
-            m = (edge * f)[..., None]
-            img = img * (1 - m * 0.8) + soft_np * (m * 0.8)
+        # rdev standard 等价:off = strength·(ramp),ramp ∈ [+1,-1] 线性斜坡
+        s = _np.clip(min(ww, hh) * magnify, 8, 40)     # 半程位移(半分辨率 px)
+        ramp_x = (0.5 - xs / ww) * 2.0                 # 左 +1 → 右 -1
+        ramp_y = (0.5 - ys / hh) * 2.0                 # 上 +1 → 下 -1
+        chan = []
+        for k in (0.0, 0.5, 1.0):                      # R/G/B 相对位移系数
+            f = s * (1.0 - aberration * k)
+            sx = _np.clip(xs + ramp_x * f, 0, ww - 1.001)
+            sy = _np.clip(ys + ramp_y * f, 0, hh - 1.001)
+            chan.append(_bilinear(img, sx, sy))
+        img[..., 0] = chan[0][..., 0]
+        img[..., 1] = chan[1][..., 1]
+        img[..., 2] = chan[2][..., 2]
+        img[..., 3] = 255.0
         out = QPixmap.fromImage(_np_to_qimage(img))
 
     out.setDevicePixelRatio(scale)
