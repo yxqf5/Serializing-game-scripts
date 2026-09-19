@@ -104,5 +104,27 @@ class TestGlassParams(unittest.TestCase):
         self.assertEqual(panel._glass_mat_key[1], self.glass._VERSION)
 
 
+    def test_new_keys_clamped(self):
+        gp = self.glass.glass_params({"glass": {"opacity": 0.05, "fresnel": 9,
+                                                "radius": 99, "solid": "坏的",
+                                                "wp": "纯色"}})
+        self.assertEqual(gp["opacity"], 0.30)
+        self.assertEqual(gp["fresnel"], 2.0)
+        self.assertEqual(gp["radius"], 36)
+        self.assertEqual(gp["solid"], "#DCE4F5")   # 非法色回退默认
+        self.assertEqual(gp["wp"], "纯色")
+        gp = self.glass.glass_params({"glass": {"wp": "自定义"}})   # 旧值兼容
+        self.assertEqual(gp["wp"], "图片")
+
+    def test_solid_wallpaper_is_flat_color(self):
+        from PySide6.QtCore import QSize
+        s = {"theme": "液态玻璃", "glass": {"wp": "纯色", "solid": "#336699"}}
+        self.glass._CACHE.clear()
+        pm = self.glass.wallpaper(QSize(300, 200), 1.0, settings=s)
+        img = pm.toImage()
+        self.assertEqual(img.pixelColor(10, 10).name().lower(), "#336699")
+        self.assertEqual(img.pixelColor(280, 180).name().lower(), "#336699")
+
+
 if __name__ == "__main__":
     unittest.main()

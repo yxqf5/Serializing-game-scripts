@@ -84,28 +84,40 @@ _PALETTES = {
 _GLASS_DEFAULTS = {
     "blur": 10.0,       # 模糊 px
     "saturate": 1.4,    # 饱和倍率
-    "magnify": 0.30,    # 透镜位移(占短边比例)
-    "aberration": 0.12, # 三通道色散
-    "tint": 30,         # 白染 alpha
-    "wp": "极光",        # 壁纸变体 / "自定义"
-    "custom": "",       # 自定义壁纸路径
+    "magnify": 0.30,    # 扭曲置换(透镜位移,占短边比例)
+    "aberration": 0.12, # 色差(三通道错位)
+    "tint": 30,         # 白染 alpha(辅助)
+    "opacity": 1.0,     # 玻璃透明度(材质绘制不透明度,越低越透)
+    "fresnel": 1.0,     # 菲涅尔高光强度(棱边高光倍率)
+    "radius": 12,       # 圆角大小(逻辑 px,>=短边一半即为胶囊)
+    "wp": "极光",        # 背景:极光/落日金/青雾/图片/纯色
+    "custom": "",       # 图片背景路径
+    "solid": "#DCE4F5", # 纯色背景色值
 }
+_WP_VARIANTS = ("极光", "落日金", "青雾", "图片", "纯色")
 
 
 def glass_params(settings):
     """settings["glass"] → 完整参数 dict(缺键回退默认,类型强转)。"""
     gp = dict(_GLASS_DEFAULTS)
     gp.update((settings or {}).get("glass") or {})
+    if gp.get("wp") == "自定义":
+        gp["wp"] = "图片"   # 旧值兼容
     try:
         gp["blur"] = max(2.0, min(24.0, float(gp["blur"])))
         gp["saturate"] = max(1.0, min(2.2, float(gp["saturate"])))
         gp["magnify"] = max(0.0, min(0.6, float(gp["magnify"])))
         gp["aberration"] = max(0.0, min(0.3, float(gp["aberration"])))
         gp["tint"] = int(max(0, min(80, int(gp["tint"]))))
+        gp["opacity"] = max(0.30, min(1.0, float(gp["opacity"])))
+        gp["fresnel"] = max(0.0, min(2.0, float(gp["fresnel"])))
+        gp["radius"] = int(max(0, min(36, int(gp["radius"]))))
+        c = QColor(str(gp["solid"]))
+        gp["solid"] = c.name() if c.isValid() else _GLASS_DEFAULTS["solid"]
     except Exception:
         gp = dict(_GLASS_DEFAULTS)
-    if gp["wp"] not in _PALETTES and gp["wp"] != "自定义":
-        gp["wp"] = "极光"
+    if gp["wp"] not in _WP_VARIANTS:
+        gp["wp"] = "极光"   # 兼容旧值:"自定义" 视作"图片"
     return gp
 
 
@@ -157,23 +169,34 @@ def wallpaper(size, dpr, vivid=True, settings=None):
     variant = gp["wp"]
     custom = gp.get("custom") or ""
     ckey = ""
-    if variant == "自定义" and custom:
+    if variant == "图片" and custom:
         try:
             ckey = "%s:%d" % (os.path.abspath(custom), int(os.path.getmtime(custom)))
         except Exception:
             ckey = custom
+    elif variant == "纯色":
+        ckey = gp["solid"]
     key = (int(size.width()), int(size.height()), round(dpr, 2), variant, ckey, _VERSION)
     pm = _CACHE.get(key)
     if pm is not None:
         return pm
-    if variant == "自定义" and custom:
+    if variant == "纯色":
+        c = QColor(gp["solid"])
+        pm = QPixmap(int(size.width() * dpr), int(size.height() * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(c)
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = pm
+        return pm
+    if variant == "图片" and custom:
         pm = _custom_image(custom, size, dpr)
         if pm is not None:
             if len(_CACHE) >= _CACHE_MAX:
                 _CACHE.clear()
             _CACHE[key] = pm
             return pm
-        variant = "极光"   # 自定义失效回退
+        variant = "极光"   # 图片加载失败回退
     pal = _PALETTES.get(variant, _PALETTES["极光"])
     pm = QPixmap(int(size.width() * dpr), int(size.height() * dpr))
     pm.setDevicePixelRatio(dpr)
@@ -389,12 +412,20 @@ class GlassCanvas(QWidget):
         p.end()
 
 
-def _paint_glass(widget, p, radius, tint_alpha=None, gloss=True):
-    """把 material() 画到 widget:圆角裁剪 + 轻白染 + 顶部高光 + 高光棱边。"""
+def _paint_glass(widget, p, radius=None, tint_alpha=None, gloss=True):
+    """把 material() 画到 widget:圆角裁剪 + 透明度 + 轻白染 + 高光棱边。
+
+    radius=None 时取调参面板的圆角(被短边一半 clamp,胶囊自然成立);
+    透明度 = 材质绘制不透明度(越低,壁纸透出越清晰);菲涅尔 = 棱边
+    高光 alpha 倍率。
+    """
     from ui_qt import theme
     t = theme.current(widget._settings)
+    gp = glass_params(widget._settings)
+    if radius is None:
+        radius = gp["radius"]
     if tint_alpha is None:
-        tint_alpha = glass_params(widget._settings)["tint"]
+        tint_alpha = gp["tint"]
     rect = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
     rad = min(radius, min(widget.width(), widget.height()) / 2 - 1)
     path = QPainterPath()
@@ -402,8 +433,10 @@ def _paint_glass(widget, p, radius, tint_alpha=None, gloss=True):
     p.save()
     p.setClipPath(path)
     try:
-        pm = material(widget, radius)
+        pm = material(widget, rad)
+        p.setOpacity(gp["opacity"])
         p.drawPixmap(QRect(0, 0, widget.width(), widget.height()), pm)
+        p.setOpacity(1.0)
     except Exception:
         p.fillRect(widget.rect(), QColor(250, 248, 252, 235))   # 兜底乳白
     # 轻白染(亮度感主要来自材质的提饱和/提亮,白染只做轻微统一)
@@ -419,23 +452,28 @@ def _paint_glass(widget, p, radius, tint_alpha=None, gloss=True):
     # 高光棱边(rdev 复刻):1.5px 渐变环 + 1px 亮环(双层叠加)
     # + 顶缘内发光带 + 底缘内暗线 + 外缘暗细线
     if rad > 0:
+        fr = gp["fresnel"]
+
+        def _fa(a):
+            return max(0, min(255, int(a * fr)))
+
         rim1 = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        rim1.setColorAt(0.0, QColor(255, 255, 255, 150))
-        rim1.setColorAt(0.5, QColor(255, 255, 255, 55))
-        rim1.setColorAt(1.0, QColor(255, 255, 255, 120))
+        rim1.setColorAt(0.0, QColor(255, 255, 255, _fa(150)))
+        rim1.setColorAt(0.5, QColor(255, 255, 255, _fa(55)))
+        rim1.setColorAt(1.0, QColor(255, 255, 255, _fa(120)))
         p.setPen(QPen(QBrush(rim1), 1.5))
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawRoundedRect(rect.adjusted(0.75, 0.75, -0.75, -0.75),
                           max(0.0, rad - 1), max(0.0, rad - 1))
         rim2 = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        rim2.setColorAt(0.0, QColor(255, 255, 255, 210))
-        rim2.setColorAt(0.5, QColor(255, 255, 255, 70))
-        rim2.setColorAt(1.0, QColor(255, 255, 255, 150))
+        rim2.setColorAt(0.0, QColor(255, 255, 255, _fa(210)))
+        rim2.setColorAt(0.5, QColor(255, 255, 255, _fa(70)))
+        rim2.setColorAt(1.0, QColor(255, 255, 255, _fa(150)))
         p.setPen(QPen(QBrush(rim2), 1.0))
         p.drawRoundedRect(rect.adjusted(0.4, 0.4, -0.4, -0.4),
                           max(0.0, rad - 0.6), max(0.0, rad - 0.6))
         top = QLinearGradient(0, 0, 0, 6)
-        top.setColorAt(0.0, QColor(255, 255, 255, 130))
+        top.setColorAt(0.0, QColor(255, 255, 255, _fa(130)))
         top.setColorAt(1.0, QColor(255, 255, 255, 0))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(top))
@@ -471,8 +509,8 @@ class GlassCard(QFrame):
         if t.get("wallpaper"):
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            radius = self._radius if self._radius is not None else t.get("radius", 12)
-            _paint_glass(self, p, radius)
+            # 显式 radius(侧栏 0)优先;None → 调参面板圆角
+            _paint_glass(self, p, self._radius)
             p.end()
         else:
             super().paintEvent(ev)
@@ -495,5 +533,5 @@ class GlassPanel(GlassCard):
             p.drawLine(0, 0, self.width() - 1, 0)
             p.end()
             return
-        _paint_glass(self, p, 999)
+        _paint_glass(self, p)   # 调参圆角(≥短边一半即胶囊)
         p.end()

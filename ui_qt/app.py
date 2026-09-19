@@ -185,6 +185,7 @@ class MainWindow(QMainWindow):
         self._bar_wrap_lay.setContentsMargins(0, 0, 0, 0)
         self._bar_wrap_lay.addWidget(self._build_run_bar())
         body_l.addWidget(self._bar_wrap)
+        self._glass_panel = None
         self._apply_bar_float()
         self._apply_sidebar_shadow()
 
@@ -202,11 +203,29 @@ class MainWindow(QMainWindow):
             self.stack.addWidget(w)
 
     def _refresh_glass_button(self):
-        """调参入口仅玻璃主题显示;切走时收起面板。"""
+        """悬浮小球仅玻璃主题显示;切走时收起面板并隐藏小球。"""
         show = bool(self._theme().get("wallpaper"))
-        self._glass_btn.setVisible(show)
+        if show and getattr(self, "_glass_ball", None) is None:
+            from ui_qt.glass_tune import GlassBall
+            self._glass_ball = GlassBall(self.settings, self.centralWidget())
+            self._glass_ball.clicked.connect(self._toggle_glass_tune)
+        if getattr(self, "_glass_ball", None) is not None:
+            self._glass_ball.setVisible(show)
+            if show:
+                self._place_glass_ball()
         if not show and self._glass_panel is not None:
             self._glass_panel.hide()
+
+    def _place_glass_ball(self):
+        """小球固定在窗口右下角:运行条可见时浮于其上,否则贴底。"""
+        ball = getattr(self, "_glass_ball", None)
+        if ball is None or not ball.isVisible():
+            return
+        c = self.centralWidget()
+        above_bar = self.run_bar.isVisible() if hasattr(self, "run_bar") else False
+        lift = 78 if above_bar else 16
+        ball.move(c.width() - ball.width() - 18,
+                  c.height() - ball.height() - lift)
 
     def _toggle_glass_tune(self):
         """右下角浮出/收起液态玻璃调参面板。"""
@@ -221,9 +240,10 @@ class MainWindow(QMainWindow):
             self._glass_panel.setWindowFlags(Qt.Widget)
         self._glass_panel.sync()
         self._glass_panel.adjustSize()
+        ball = self._glass_ball
         c = self.centralWidget()
-        x = max(8, c.width() - self._glass_panel.width() - 18)
-        y = max(8, c.height() - self._glass_panel.height() - 80)
+        x = max(8, ball.x() + ball.width() - self._glass_panel.width())
+        y = max(8, ball.y() - self._glass_panel.height() - 10)
         self._glass_panel.move(x, y)
         self._glass_panel.show()
         self._glass_panel.raise_()
@@ -449,17 +469,6 @@ class MainWindow(QMainWindow):
         self.global_stop_btn.setFixedSize(96, 40)
         self.global_stop_btn.clicked.connect(self.stop_run)
         bl.addWidget(self.global_stop_btn)
-
-        # 液态玻璃调参入口(窗口右下角;仅玻璃主题可见)
-        self._glass_btn = QPushButton("🎨")
-        self._glass_btn.setProperty("class", "ghost")
-        self._glass_btn.setFont(theme.font(self.settings, 13))
-        self._glass_btn.setFixedSize(40, 40)
-        self._glass_btn.setToolTip("调整液态玻璃与壁纸")
-        self._glass_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._glass_btn.clicked.connect(self._toggle_glass_tune)
-        bl.addWidget(self._glass_btn)
-        self._glass_panel = None
 
         # 兼容旧引用习惯
         self.run_btn = self.global_start_btn
@@ -817,6 +826,7 @@ class MainWindow(QMainWindow):
         self.current_view = name
         # 主页的运行控制由「运行中枢」主卡接管,隐藏全局运行条
         self.run_bar.setVisible(name != "home")
+        self._place_glass_ball()
         if name != "home":
             # 离开主页时退出专注模式(旧 go 语义)
             try:
@@ -1070,6 +1080,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._schedule_window_save()
+        self._place_glass_ball()
 
     def changeEvent(self, event):
         super().changeEvent(event)

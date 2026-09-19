@@ -153,7 +153,7 @@ class CornerCard(QFrame):
             from ui_qt import glass
             p = QPainter(self)
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            glass._paint_glass(self, p, t.get("radius", 12))
+            glass._paint_glass(self, p)   # 调参圆角
             p.end()
             self._paint_corners(glass=True)
             return
