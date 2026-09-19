@@ -8,9 +8,9 @@ GlassBall:固定在窗口右下角的悬浮圆形玻璃小球(不随内容滚动
 """
 from PySide6.QtCore import QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractButton, QColorDialog, QComboBox,
-                               QFileDialog, QHBoxLayout, QLabel, QPushButton,
-                               QSlider, QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractButton, QCheckBox, QColorDialog,
+                               QComboBox, QFileDialog, QHBoxLayout, QLabel,
+                               QPushButton, QSlider, QVBoxLayout)
 
 from ui_qt import theme
 from ui_qt.glass import GlassCard, _GLASS_DEFAULTS, _PALETTES
@@ -102,6 +102,18 @@ class GlassTunePanel(GlassCard):
         brow.addWidget(self._color_btn)
         v.addLayout(brow)
 
+        # ---- 动态壁纸开关 ----
+        arow = QHBoxLayout()
+        arow.setSpacing(8)
+        self._anim_cb = QCheckBox("动态壁纸(柔光缓慢漂移)")
+        self._anim_cb.setFont(theme.font(main.settings, 10))
+        self._anim_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._anim_cb.setChecked(bool(self._gp().get("animated", True)))
+        self._anim_cb.toggled.connect(self._on_anim_toggled)
+        arow.addWidget(self._anim_cb)
+        arow.addStretch(1)
+        v.addLayout(arow)
+
         # ---- 滑杆(名称/最小/最大/键/格式化) ----
         self._sliders = {}
         rows = (
@@ -170,6 +182,10 @@ class GlassTunePanel(GlassCard):
             return float(x)
         return x / 100.0
 
+    def _on_anim_toggled(self, on):
+        self._gp()["animated"] = bool(on)
+        self._apply()
+
     def _sync_buttons(self):
         gp = self._gp()
         self._file_btn.setVisible(gp.get("wp") == "图片")
@@ -186,6 +202,9 @@ class GlassTunePanel(GlassCard):
         self._bg_combo.setCurrentText(wp if wp in ("极光", "落日金", "青雾",
                                                    "图片", "纯色") else "极光")
         self._bg_combo.blockSignals(False)
+        self._anim_cb.blockSignals(True)
+        self._anim_cb.setChecked(bool(gp.get("animated", True)))
+        self._anim_cb.blockSignals(False)
         for key, (slider, val, fmt) in self._sliders.items():
             slider.blockSignals(True)
             slider.setValue(self._to_slider(key, gp.get(key, _GLASS_DEFAULTS[key])))

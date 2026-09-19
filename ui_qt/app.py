@@ -162,6 +162,8 @@ class MainWindow(QMainWindow):
             from ui_qt.glass import GlassCanvas
             central = GlassCanvas(self.settings)
         except Exception:
+            import traceback, sys
+            traceback.print_exc()   # 静默回退曾掩盖画布缺失,必须留痕
             central = QWidget()
         self.setCentralWidget(central)
         root = QHBoxLayout(central)

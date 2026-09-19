@@ -15,9 +15,10 @@ Qt 侧等价实现:
   GlassCard:   通用玻璃卡(队列卡/侧栏),非玻璃主题回退 QSS 平板。
   GlassPanel:  控制层浮动胶囊玻璃(底部运行条)。
 """
+import math
 import os
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import QFrame, QWidget
@@ -30,6 +31,8 @@ except Exception:   # 无 numpy 时退化为无位移的模糊玻璃
 _CACHE = {}
 _CACHE_MAX = 8
 _VERSION = 0          # 调参版本号:面板每次改动 +1,材质缓存键随之失效
+_FRAME = 0            # 动画帧计数(动态壁纸漂移相位)
+_ANIM_INTERVAL_MS = 80   # 动画帧间隔(12.5fps;漂移缓慢,足够顺滑)
 
 # 壁纸预设:每个变体一套 (天空渐变, 柔光色斑, 地平线带, 雾色)
 # 结构参照 rdev card.png(亮背景+暗色剪影横穿玻璃边缘)
@@ -93,6 +96,7 @@ _GLASS_DEFAULTS = {
     "wp": "极光",        # 背景:极光/落日金/青雾/图片/纯色
     "custom": "",       # 图片背景路径
     "solid": "#DCE4F5", # 纯色背景色值
+    "animated": True,   # 动态壁纸:柔光色斑缓慢漂移
 }
 _WP_VARIANTS = ("极光", "落日金", "青雾", "图片", "纯色")
 
@@ -114,6 +118,7 @@ def glass_params(settings):
         gp["radius"] = int(max(0, min(36, int(gp["radius"]))))
         c = QColor(str(gp["solid"]))
         gp["solid"] = c.name() if c.isValid() else _GLASS_DEFAULTS["solid"]
+        gp["animated"] = bool(gp.get("animated", True))
     except Exception:
         gp = dict(_GLASS_DEFAULTS)
     if gp["wp"] not in _WP_VARIANTS:
@@ -125,6 +130,21 @@ def bump_version():
     """调参面板改动后调用:材质/壁纸缓存键全部失效。"""
     global _VERSION
     _VERSION += 1
+
+
+def next_frame():
+    """动态壁纸:推进一帧(玻璃画布定时器每 tick 调用)。"""
+    global _FRAME
+    _FRAME += 1
+
+
+def current_frame():
+    return _FRAME
+
+
+def animating(settings):
+    """是否需要动画(玻璃主题 + 开关开启)。"""
+    return bool(glass_params(settings).get("animated"))
 
 
 def _custom_image(path, size, dpr):
@@ -159,42 +179,45 @@ def _blob(p, w, h, cx, cy, r, rgba):
     p.drawEllipse(QRectF(cx * w - rr, cy * h - rr, rr * 2, rr * 2))
 
 
-def wallpaper(size, dpr, vivid=True, settings=None):
+def wallpaper(size, dpr, vivid=True, settings=None, frame=None):
     """全幅流光壁纸:亮天空 + 地平线剪影带 + 雾状下景。
 
-    变体与自定义图从 settings["glass"] 读取(wp/custom);自定义图按
-    cover 铺满,加载失败回退预设变体。缓存键含变体与文件 mtime。
+    变体/图片/纯色由 settings["glass"] 读取。frame 不为 None 时为动态
+    模式:柔光色斑按多频正弦缓慢漂移(每帧重绘,不进缓存);None 为静态
+    模式(缓存键含变体/自定义图 mtime/调参版本)。
     """
     gp = glass_params(settings)
+    animated = frame is not None
     variant = gp["wp"]
     custom = gp.get("custom") or ""
     ckey = ""
-    if variant == "图片" and custom:
-        try:
-            ckey = "%s:%d" % (os.path.abspath(custom), int(os.path.getmtime(custom)))
-        except Exception:
-            ckey = custom
-    elif variant == "纯色":
-        ckey = gp["solid"]
-    key = (int(size.width()), int(size.height()), round(dpr, 2), variant, ckey, _VERSION)
-    pm = _CACHE.get(key)
-    if pm is not None:
-        return pm
+    if not animated:
+        if variant == "图片" and custom:
+            try:
+                ckey = "%s:%d" % (os.path.abspath(custom), int(os.path.getmtime(custom)))
+            except Exception:
+                ckey = custom
+        elif variant == "纯色":
+            ckey = gp["solid"]
+    key = (int(size.width()), int(size.height()), round(dpr, 2), variant, ckey,
+           _VERSION, frame if animated else -1)
+    if not animated:
+        pm = _CACHE.get(key)
+        if pm is not None:
+            return pm
     if variant == "纯色":
         c = QColor(gp["solid"])
         pm = QPixmap(int(size.width() * dpr), int(size.height() * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(c)
-        if len(_CACHE) >= _CACHE_MAX:
-            _CACHE.clear()
-        _CACHE[key] = pm
+        if not animated:
+            _CACHE[key] = pm
         return pm
     if variant == "图片" and custom:
         pm = _custom_image(custom, size, dpr)
         if pm is not None:
-            if len(_CACHE) >= _CACHE_MAX:
-                _CACHE.clear()
-            _CACHE[key] = pm
+            if not animated:
+                _CACHE[key] = pm
             return pm
         variant = "极光"   # 图片加载失败回退
     pal = _PALETTES.get(variant, _PALETTES["极光"])
@@ -208,9 +231,12 @@ def wallpaper(size, dpr, vivid=True, settings=None):
     for stop, color in pal["sky"]:
         sky.setColorAt(stop, QColor(color))
     p.fillRect(0, 0, w, h, sky)
-    # 2) 彩色柔光(中景色相)
-    for cx, cy, r, rgba in pal["blobs"]:
-        _blob(p, w, h, cx, cy, r, rgba)
+    # 2) 彩色柔光(中景色相;动态模式下多频正弦缓慢漂移)
+    ph = float(frame or 0)
+    for i, (cx, cy, r, rgba) in enumerate(pal["blobs"]):
+        dx = 0.055 * math.sin(2 * math.pi * (ph * 0.010 + i * 0.37))
+        dy = 0.045 * math.sin(2 * math.pi * (ph * 0.007 + i * 0.61))
+        _blob(p, w, h, cx + dx, cy + dy, r, rgba)
     # 3) 地平线剪影带(上缘清晰下缘渐隐)
     hz = pal["haze"]
     for y0, amp, color in pal["horizon"]:
@@ -238,9 +264,10 @@ def wallpaper(size, dpr, vivid=True, settings=None):
     p.setPen(Qt.PenStyle.NoPen)
     p.drawEllipse(QRectF(-w * 0.25, -h * 0.25, w * 1.5, h * 1.5))
     p.end()
-    if len(_CACHE) >= _CACHE_MAX:
-        _CACHE.clear()
-    _CACHE[key] = pm
+    if not animated:
+        if len(_CACHE) >= _CACHE_MAX:
+            _CACHE.clear()
+        _CACHE[key] = pm
     return pm
 
 
@@ -313,6 +340,7 @@ def material(widget, radius, blur_px=None, saturate=None, magnify=None,
     saturate = gp["saturate"] if saturate is None else float(saturate)
     magnify = gp["magnify"] if magnify is None else float(magnify)
     aberration = gp["aberration"] if aberration is None else float(aberration)
+    frame = current_frame()
     """面板后方的液态玻璃材质 → QPixmap(物理像素,已设 DPR)。
 
     rdev/liquid-glass-react standard 模式等价(源码逆向结论):
@@ -331,7 +359,7 @@ def material(widget, radius, blur_px=None, saturate=None, magnify=None,
     # 材质是模糊的:位置按 8px 网格吸附,滚动/微动不至于每像素重算
     gx = origin.x() // 8 * 8
     gy = origin.y() // 8 * 8
-    key = ("mat", _VERSION, gp["wp"], gx, gy,
+    key = ("mat", _VERSION, _FRAME, gp["wp"], gx, gy,
            widget.width(), widget.height(), round(dpr, 2), int(radius))
     pm = getattr(widget, "_glass_mat", None)
     if pm is not None and getattr(widget, "_glass_mat_key", None) == key:
@@ -340,7 +368,9 @@ def material(widget, radius, blur_px=None, saturate=None, magnify=None,
     scale = dpr * 0.5                     # 半分辨率(玻璃是模糊的)
     w = max(4, int(widget.width() * scale))
     h = max(4, int(widget.height() * scale))
-    src = wallpaper(win.size(), dpr, settings=getattr(widget, "_settings", None))
+    src = wallpaper(win.size(), dpr,
+                   settings=getattr(widget, "_settings", None),
+                   frame=(_FRAME if gp.get("animated") else None))
 
     # 1) 足迹采样 + 模糊出血 margin(margin 只为模糊边缘不发黑)
     m = int(blur_px * dpr * 0.5) + 2
@@ -391,24 +421,61 @@ def material(widget, radius, blur_px=None, saturate=None, magnify=None,
 
 
 class GlassCanvas(QWidget):
-    """主窗口中央画布:玻璃主题画整面壁纸,其余主题按主题底色填充。"""
+    """主窗口中央画布:玻璃主题画整面壁纸(动态模式按帧漂移),其余主题按主题底色填充。"""
 
     def __init__(self, settings, parent=None):
         super().__init__(parent)
         self._settings = settings or {}
+        self._tick = 0
         # 全局 QSS 对 QWidget 的透明背景规则不得盖掉这里的自绘
         self.setAttribute(Qt.WA_StyledBackground, False)
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(_ANIM_INTERVAL_MS)
+        self._anim_timer.timeout.connect(self._tick_anim)
+
+    def _tick_anim(self):
+        """动态壁纸心跳:推进一帧;画布每帧重绘,玻璃面板每 3 帧同步。"""
+        from ui_qt import theme
+        if not (theme.current(self._settings).get("wallpaper")
+                and glass_params(self._settings).get("animated")
+                and self.isVisible() and not self.window().isMinimized()):
+            self._anim_timer.stop()
+            return
+        next_frame()
+        self.update()
+        self._tick += 1
+        if self._tick % 3 == 0:
+            for w in self.window().findChildren(QWidget):
+                if hasattr(w, "_glass_mat_key"):
+                    w._glass_mat_key = None
+                    w.update()
+
+    def _ensure_anim(self):
+        """按需启停动画心跳(条件不满足时自动停止,不烧 CPU)。"""
+        from ui_qt import theme
+        want = (theme.current(self._settings).get("wallpaper")
+                and glass_params(self._settings).get("animated")
+                and self.isVisible() and not self.window().isMinimized())
+        if want and not self._anim_timer.isActive():
+            self._anim_timer.start()
+        elif not want and self._anim_timer.isActive():
+            self._anim_timer.stop()
 
     def paintEvent(self, ev):
         from ui_qt import theme
         t = theme.current(self._settings)
         p = QPainter(self)
         if t.get("wallpaper"):
+            animated = bool(glass_params(self._settings).get("animated"))
             p.drawPixmap(self.rect(),
                          wallpaper(self.size(), self.devicePixelRatioF(),
-                                   settings=self._settings))
+                                   settings=self._settings,
+                                   frame=(_FRAME if animated else None)))
+            self._ensure_anim()
         else:
             p.fillRect(self.rect(), QColor(t["bg"]))
+            if self._anim_timer.isActive():
+                self._anim_timer.stop()
         p.end()
 
 
