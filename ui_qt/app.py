@@ -201,6 +201,42 @@ class MainWindow(QMainWindow):
         for w in self.pages.values():
             self.stack.addWidget(w)
 
+    def _refresh_glass_button(self):
+        """调参入口仅玻璃主题显示;切走时收起面板。"""
+        show = bool(self._theme().get("wallpaper"))
+        self._glass_btn.setVisible(show)
+        if not show and self._glass_panel is not None:
+            self._glass_panel.hide()
+
+    def _toggle_glass_tune(self):
+        """右下角浮出/收起液态玻璃调参面板。"""
+        if self._glass_panel is not None and self._glass_panel.isVisible():
+            self._glass_panel.hide()
+            return
+        from ui_qt.glass_tune import GlassTunePanel
+        if self._glass_panel is None:
+            self._glass_panel = GlassTunePanel(self)
+            self._glass_panel.changed.connect(self._on_glass_changed)
+            self._glass_panel.setParent(self.centralWidget())
+            self._glass_panel.setWindowFlags(Qt.Widget)
+        self._glass_panel.sync()
+        self._glass_panel.adjustSize()
+        c = self.centralWidget()
+        x = max(8, c.width() - self._glass_panel.width() - 18)
+        y = max(8, c.height() - self._glass_panel.height() - 80)
+        self._glass_panel.move(x, y)
+        self._glass_panel.show()
+        self._glass_panel.raise_()
+
+    def _on_glass_changed(self):
+        """调参面板改动:失效材质缓存,全量重绘。"""
+        from ui_qt import glass
+        glass.bump_version()
+        for w in self.findChildren(QWidget):
+            if hasattr(w, "_glass_mat_key"):
+                w._glass_mat_key = None
+            w.update()
+
     def _apply_bar_float(self):
         """液态玻璃:运行条离边悬浮(iOS 26 控制层浮在内容上)+ 大软投影;其他贴边。"""
         t = self._theme()
@@ -222,6 +258,7 @@ class MainWindow(QMainWindow):
         elif getattr(bar, "_shadow", None) is not None:
             bar.setGraphicsEffect(None)
             bar._shadow = None
+        self._refresh_glass_button()
 
     def _apply_sidebar_shadow(self):
         """玻璃主题:侧栏右缘落影(浮于壁纸之上);其他主题无。"""
@@ -412,6 +449,17 @@ class MainWindow(QMainWindow):
         self.global_stop_btn.setFixedSize(96, 40)
         self.global_stop_btn.clicked.connect(self.stop_run)
         bl.addWidget(self.global_stop_btn)
+
+        # 液态玻璃调参入口(窗口右下角;仅玻璃主题可见)
+        self._glass_btn = QPushButton("🎨")
+        self._glass_btn.setProperty("class", "ghost")
+        self._glass_btn.setFont(theme.font(self.settings, 13))
+        self._glass_btn.setFixedSize(40, 40)
+        self._glass_btn.setToolTip("调整液态玻璃与壁纸")
+        self._glass_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._glass_btn.clicked.connect(self._toggle_glass_tune)
+        bl.addWidget(self._glass_btn)
+        self._glass_panel = None
 
         # 兼容旧引用习惯
         self.run_btn = self.global_start_btn

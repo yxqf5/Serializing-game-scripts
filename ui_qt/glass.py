@@ -15,9 +15,9 @@ Qt 侧等价实现:
   GlassCard:   通用玻璃卡(队列卡/侧栏),非玻璃主题回退 QSS 平板。
   GlassPanel:  控制层浮动胶囊玻璃(底部运行条)。
 """
-import weakref
+import os
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter,
                            QPainterPath, QPen, QPixmap, QRadialGradient)
 from PySide6.QtWidgets import QFrame, QWidget
@@ -29,6 +29,111 @@ except Exception:   # 无 numpy 时退化为无位移的模糊玻璃
 
 _CACHE = {}
 _CACHE_MAX = 8
+_VERSION = 0          # 调参版本号:面板每次改动 +1,材质缓存键随之失效
+
+# 壁纸预设:每个变体一套 (天空渐变, 柔光色斑, 地平线带, 雾色)
+# 结构参照 rdev card.png(亮背景+暗色剪影横穿玻璃边缘)
+_PALETTES = {
+    "极光": {
+        "sky": ((0.0, "#F2E7DC"), (0.28, "#DCC8EC"), (0.45, "#B9AEE8")),
+        "blobs": (
+            (0.16, 0.18, 0.46, (196, 120, 235, 190)),   # 紫罗兰(左上)
+            (0.88, 0.16, 0.50, (250, 140, 130, 180)),   # 珊瑚(右上)
+            (0.10, 0.86, 0.46, (110, 130, 245, 185)),   # 靛蓝(左下)
+            (0.64, 0.96, 0.48, (90, 170, 250, 175)),    # 天蓝(下中)
+            (0.50, 0.44, 0.40, (255, 170, 205, 150)),   # 玫粉(中央)
+            (0.30, 0.70, 0.36, (150, 165, 250, 140)),   # 蓝紫(中下)
+            (0.78, 0.46, 0.30, (255, 200, 150, 110)),   # 蜜桃(右中)
+        ),
+        "horizon": ((0.31, 0.020, (110, 92, 160, 205)),
+                    (0.365, 0.015, (140, 120, 185, 140))),
+        "haze": (214, 200, 240),
+    },
+    "落日金": {
+        "sky": ((0.0, "#FBEFD9"), (0.28, "#F6DFC0"), (0.45, "#EBBFA0")),
+        "blobs": (
+            (0.18, 0.20, 0.46, (250, 170, 110, 170)),   # 琥珀(左上)
+            (0.86, 0.16, 0.50, (244, 130, 130, 175)),   # 玫红(右上)
+            (0.12, 0.86, 0.46, (214, 150, 200, 150)),   # 藕紫(左下)
+            (0.66, 0.94, 0.48, (250, 190, 120, 150)),   # 金(下中)
+            (0.50, 0.46, 0.40, (255, 200, 160, 140)),   # 暖白(中央)
+            (0.30, 0.70, 0.36, (240, 160, 140, 130)),   # 珊瑚(中下)
+        ),
+        "horizon": ((0.31, 0.020, (110, 74, 76, 175)),
+                    (0.365, 0.015, (140, 100, 96, 120))),
+        "haze": (244, 220, 200),
+    },
+    "青雾": {
+        "sky": ((0.0, "#E4EEF7"), (0.28, "#C9DCF0"), (0.45, "#A9C6E8")),
+        "blobs": (
+            (0.16, 0.18, 0.46, (140, 170, 225, 185)),   # 钢蓝(左上)
+            (0.88, 0.16, 0.50, (150, 205, 235, 170)),   # 青(右上)
+            (0.10, 0.86, 0.46, (120, 145, 210, 180)),   # 靛蓝(左下)
+            (0.64, 0.96, 0.48, (160, 190, 240, 165)),   # 浅蓝(下中)
+            (0.50, 0.44, 0.40, (205, 220, 250, 140)),   # 雾白(中央)
+            (0.30, 0.70, 0.36, (150, 175, 230, 135)),   # 蓝紫(中下)
+            (0.78, 0.46, 0.30, (180, 210, 245, 105)),   # 淡青(右中)
+        ),
+        "horizon": ((0.31, 0.020, (76, 92, 122, 175)),
+                    (0.365, 0.015, (102, 120, 152, 120))),
+        "haze": (208, 222, 242),
+    },
+}
+
+# 调参默认值(settings["glass"] 缺省/缺键时回退)
+_GLASS_DEFAULTS = {
+    "blur": 10.0,       # 模糊 px
+    "saturate": 1.4,    # 饱和倍率
+    "magnify": 0.30,    # 透镜位移(占短边比例)
+    "aberration": 0.12, # 三通道色散
+    "tint": 30,         # 白染 alpha
+    "wp": "极光",        # 壁纸变体 / "自定义"
+    "custom": "",       # 自定义壁纸路径
+}
+
+
+def glass_params(settings):
+    """settings["glass"] → 完整参数 dict(缺键回退默认,类型强转)。"""
+    gp = dict(_GLASS_DEFAULTS)
+    gp.update((settings or {}).get("glass") or {})
+    try:
+        gp["blur"] = max(2.0, min(24.0, float(gp["blur"])))
+        gp["saturate"] = max(1.0, min(2.2, float(gp["saturate"])))
+        gp["magnify"] = max(0.0, min(0.6, float(gp["magnify"])))
+        gp["aberration"] = max(0.0, min(0.3, float(gp["aberration"])))
+        gp["tint"] = int(max(0, min(80, int(gp["tint"]))))
+    except Exception:
+        gp = dict(_GLASS_DEFAULTS)
+    if gp["wp"] not in _PALETTES and gp["wp"] != "自定义":
+        gp["wp"] = "极光"
+    return gp
+
+
+def bump_version():
+    """调参面板改动后调用:材质/壁纸缓存键全部失效。"""
+    global _VERSION
+    _VERSION += 1
+
+
+def _custom_image(path, size, dpr):
+    """自定义壁纸:按 cover 方式铺满窗口;失败返回 None。"""
+    try:
+        img = QImage(path)
+        if img.isNull():
+            return None
+        tw, th = int(size.width() * dpr), int(size.height() * dpr)
+        s = max(tw / max(1, img.width()), th / max(1, img.height()))
+        img = img.scaled(max(1, int(img.width() * s)), max(1, int(img.height() * s)),
+                         Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                         Qt.TransformationMode.SmoothTransformation)
+        x = max(0, (img.width() - tw) // 2)
+        y = max(0, (img.height() - th) // 2)
+        out = img.copy(x, y, min(img.width(), tw), min(img.height(), th))
+        pm = QPixmap.fromImage(out)
+        pm.setDevicePixelRatio(dpr)
+        return pm
+    except Exception:
+        return None
 
 
 def _blob(p, w, h, cx, cy, r, rgba):
@@ -42,45 +147,50 @@ def _blob(p, w, h, cx, cy, r, rgba):
     p.drawEllipse(QRectF(cx * w - rr, cy * h - rr, rr * 2, rr * 2))
 
 
-# 大型柔光:多色相大半径色斑,全平滑无硬边(梦感流光)
-_BLOBS = (
-    (0.16, 0.18, 0.46, (196, 120, 235, 190)),   # 紫罗兰(左上)
-    (0.88, 0.16, 0.50, (250, 140, 130, 180)),   # 珊瑚(右上)
-    (0.10, 0.86, 0.46, (110, 130, 245, 185)),   # 靛蓝(左下)
-    (0.64, 0.96, 0.48, (90, 170, 250, 175)),    # 天蓝(下中)
-    (0.50, 0.44, 0.40, (255, 170, 205, 150)),   # 玫粉(中央)
-    (0.30, 0.70, 0.36, (150, 165, 250, 140)),   # 蓝紫(中下)
-    (0.78, 0.46, 0.30, (255, 200, 150, 110)),   # 蜜桃(右中)
-)
+def wallpaper(size, dpr, vivid=True, settings=None):
+    """全幅流光壁纸:亮天空 + 地平线剪影带 + 雾状下景。
 
-
-def wallpaper(size, dpr, vivid=True):
-    """全幅流光壁纸:亮天空 + 深紫地平线剪影带 + 雾状下景。
-
-    结构参照 rdev card.png('亮背景 + 暗色剪影横穿玻璃边缘'):头卡底缘与
-    队列卡顶缘恰好横穿地平线带,位移折射才有高对比内容可弯折。
+    变体与自定义图从 settings["glass"] 读取(wp/custom);自定义图按
+    cover 铺满,加载失败回退预设变体。缓存键含变体与文件 mtime。
     """
-    key = (int(size.width()), int(size.height()), round(dpr, 2))
+    gp = glass_params(settings)
+    variant = gp["wp"]
+    custom = gp.get("custom") or ""
+    ckey = ""
+    if variant == "自定义" and custom:
+        try:
+            ckey = "%s:%d" % (os.path.abspath(custom), int(os.path.getmtime(custom)))
+        except Exception:
+            ckey = custom
+    key = (int(size.width()), int(size.height()), round(dpr, 2), variant, ckey, _VERSION)
     pm = _CACHE.get(key)
     if pm is not None:
         return pm
+    if variant == "自定义" and custom:
+        pm = _custom_image(custom, size, dpr)
+        if pm is not None:
+            if len(_CACHE) >= _CACHE_MAX:
+                _CACHE.clear()
+            _CACHE[key] = pm
+            return pm
+        variant = "极光"   # 自定义失效回退
+    pal = _PALETTES.get(variant, _PALETTES["极光"])
     pm = QPixmap(int(size.width() * dpr), int(size.height() * dpr))
     pm.setDevicePixelRatio(dpr)
     w, h = size.width(), size.height()
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    # 1) 天空(上 45%):暖白 → 淡紫
+    # 1) 天空(上 45%)
     sky = QLinearGradient(0, 0, 0, h)
-    sky.setColorAt(0.0, QColor("#F2E7DC"))
-    sky.setColorAt(0.28, QColor("#DCC8EC"))
-    sky.setColorAt(0.45, QColor("#B9AEE8"))
+    for stop, color in pal["sky"]:
+        sky.setColorAt(stop, QColor(color))
     p.fillRect(0, 0, w, h, sky)
     # 2) 彩色柔光(中景色相)
-    for cx, cy, r, rgba in _BLOBS:
+    for cx, cy, r, rgba in pal["blobs"]:
         _blob(p, w, h, cx, cy, r, rgba)
-    # 3) 地平线剪影带(y 0.30-0.42,两层,上缘清晰下缘渐隐)
-    for y0, amp, color in ((0.31, 0.020, (110, 92, 160, 205)),
-                           (0.365, 0.015, (140, 120, 185, 140))):
+    # 3) 地平线剪影带(上缘清晰下缘渐隐)
+    hz = pal["haze"]
+    for y0, amp, color in pal["horizon"]:
         band_path = QPainterPath()
         band_path.moveTo(-0.02 * w, y0 * h)
         band_path.cubicTo(0.30 * w, (y0 - amp) * h, 0.65 * w, (y0 + amp) * h,
@@ -91,11 +201,11 @@ def wallpaper(size, dpr, vivid=True):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(*color))
         p.drawPath(band_path)
-    # 4) 下景雾化(浅紫,把下半部托回中亮度)
+    # 4) 下景雾化(把下半部托回中亮度)
     haze = QLinearGradient(0, 0.42 * h, 0, h)
-    haze.setColorAt(0.0, QColor(214, 200, 240, 0))
-    haze.setColorAt(0.5, QColor(214, 200, 240, 150))
-    haze.setColorAt(1.0, QColor(222, 208, 244, 190))
+    haze.setColorAt(0.0, QColor(hz[0], hz[1], hz[2], 0))
+    haze.setColorAt(0.5, QColor(hz[0], hz[1], hz[2], 150))
+    haze.setColorAt(1.0, QColor(hz[0], hz[1], hz[2], 190))
     p.fillRect(0, 0, w, h, haze)
     # 5) 中央轻提亮
     lg = QRadialGradient(w * 0.5, h * 0.40, max(w, h) * 0.40)
@@ -173,7 +283,13 @@ def _bilinear(img, X, Y):
             c01 * (1 - fx) * fy + c11 * fx * fy)
 
 
-def material(widget, radius, blur_px=10.0, saturate=1.4, magnify=0.5, aberration=0.12):
+def material(widget, radius, blur_px=None, saturate=None, magnify=None,
+             aberration=None):
+    gp = glass_params(getattr(widget, "_settings", None))
+    blur_px = gp["blur"] if blur_px is None else float(blur_px)
+    saturate = gp["saturate"] if saturate is None else float(saturate)
+    magnify = gp["magnify"] if magnify is None else float(magnify)
+    aberration = gp["aberration"] if aberration is None else float(aberration)
     """面板后方的液态玻璃材质 → QPixmap(物理像素,已设 DPR)。
 
     rdev/liquid-glass-react standard 模式等价(源码逆向结论):
@@ -192,7 +308,8 @@ def material(widget, radius, blur_px=10.0, saturate=1.4, magnify=0.5, aberration
     # 材质是模糊的:位置按 8px 网格吸附,滚动/微动不至于每像素重算
     gx = origin.x() // 8 * 8
     gy = origin.y() // 8 * 8
-    key = ("mat", gx, gy, widget.width(), widget.height(), round(dpr, 2), int(radius))
+    key = ("mat", _VERSION, gp["wp"], gx, gy,
+           widget.width(), widget.height(), round(dpr, 2), int(radius))
     pm = getattr(widget, "_glass_mat", None)
     if pm is not None and getattr(widget, "_glass_mat_key", None) == key:
         return pm
@@ -200,7 +317,7 @@ def material(widget, radius, blur_px=10.0, saturate=1.4, magnify=0.5, aberration
     scale = dpr * 0.5                     # 半分辨率(玻璃是模糊的)
     w = max(4, int(widget.width() * scale))
     h = max(4, int(widget.height() * scale))
-    src = wallpaper(win.size(), dpr)
+    src = wallpaper(win.size(), dpr, settings=getattr(widget, "_settings", None))
 
     # 1) 足迹采样 + 模糊出血 margin(margin 只为模糊边缘不发黑)
     m = int(blur_px * dpr * 0.5) + 2
@@ -264,16 +381,20 @@ class GlassCanvas(QWidget):
         t = theme.current(self._settings)
         p = QPainter(self)
         if t.get("wallpaper"):
-            p.drawPixmap(self.rect(), wallpaper(self.size(), self.devicePixelRatioF()))
+            p.drawPixmap(self.rect(),
+                         wallpaper(self.size(), self.devicePixelRatioF(),
+                                   settings=self._settings))
         else:
             p.fillRect(self.rect(), QColor(t["bg"]))
         p.end()
 
 
-def _paint_glass(widget, p, radius, tint_alpha=30, gloss=True):
+def _paint_glass(widget, p, radius, tint_alpha=None, gloss=True):
     """把 material() 画到 widget:圆角裁剪 + 轻白染 + 顶部高光 + 高光棱边。"""
     from ui_qt import theme
     t = theme.current(widget._settings)
+    if tint_alpha is None:
+        tint_alpha = glass_params(widget._settings)["tint"]
     rect = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
     rad = min(radius, min(widget.width(), widget.height()) / 2 - 1)
     path = QPainterPath()
@@ -374,5 +495,5 @@ class GlassPanel(GlassCard):
             p.drawLine(0, 0, self.width() - 1, 0)
             p.end()
             return
-        _paint_glass(self, p, 999, tint_alpha=22)
+        _paint_glass(self, p, 999)
         p.end()

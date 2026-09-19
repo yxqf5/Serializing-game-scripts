@@ -57,5 +57,52 @@ class TestGlassMaterial(unittest.TestCase):
         self.assertNotEqual(edge, mid)
 
 
+class TestGlassParams(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        from ui_qt import glass
+        cls.glass = glass
+        from PySide6.QtWidgets import QWidget
+        from PySide6.QtCore import Qt
+        cls.host = QWidget()
+        cls.host.resize(800, 600)
+        cls.host.setAttribute(Qt.WA_StyledBackground, False)
+
+    def test_glass_params_defaults_and_coercion(self):
+        gp = self.glass.glass_params({})
+        self.assertEqual(gp["blur"], 10.0)
+        self.assertEqual(gp["wp"], "极光")
+        gp = self.glass.glass_params({"glass": {"blur": "99", "saturate": 5,
+                                                "wp": "不存在"}})
+        self.assertEqual(gp["blur"], 24.0)      # clamp 到上限
+        self.assertEqual(gp["saturate"], 2.2)   # clamp
+        self.assertEqual(gp["wp"], "极光")       # 未知变体回退
+
+    def test_wallpaper_variants_differ_and_cache(self):
+        from PySide6.QtCore import QSize
+        s1 = {"theme": "液态玻璃", "glass": {"wp": "极光"}}
+        s2 = {"theme": "液态玻璃", "glass": {"wp": "青雾"}}
+        self.glass._CACHE.clear()
+        m1 = self.glass.wallpaper(QSize(400, 300), 1.0, settings=s1)
+        m2 = self.glass.wallpaper(QSize(400, 300), 1.0, settings=s2)
+        m1b = self.glass.wallpaper(QSize(400, 300), 1.0, settings=s1)
+        self.assertIs(m1, m1b)                   # 同变体缓存命中
+        c1 = m1.toImage().pixelColor(200, 120).getRgb()
+        c2 = m2.toImage().pixelColor(200, 120).getRgb()
+        self.assertNotEqual(c1, c2)              # 不同变体颜色不同
+
+    def test_material_respects_settings_params(self):
+        panel = QWidget(self.host)
+        panel._settings = {"theme": "液态玻璃",
+                           "glass": {"blur": 6, "magnify": 0.1}}
+        panel.setGeometry(120, 120, 260, 100)
+        self.host.show()
+        self.app.processEvents()
+        mat = self.glass.material(panel, 12)
+        self.assertEqual(mat.width(), int(260 * 0.5))
+        self.assertEqual(panel._glass_mat_key[1], self.glass._VERSION)
+
+
 if __name__ == "__main__":
     unittest.main()
