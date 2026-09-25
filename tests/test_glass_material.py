@@ -147,6 +147,19 @@ class TestGlassParams(unittest.TestCase):
         m = mat.pixelColor(mat.width() // 2, mat.height() // 2).getRgb()[:3]
         self.assertLessEqual(sum(abs(a - c) for a, c in zip(b, m)), 60)
 
+    def test_wallpaper_no_hard_edges(self):
+        import numpy as np
+        from PySide6.QtCore import QSize
+        for wp in ("极光", "落日金", "青雾"):
+            s = {"theme": "液态玻璃", "glass": {"wp": wp}}
+            self.glass._CACHE.clear()
+            img = self.glass.wallpaper(QSize(400, 300), 1.0, settings=s).toImage()
+            a = np.asarray(img.constBits(), dtype=np.uint8)                .reshape(img.bytesPerLine(), -1)[:, :400*4].reshape(300, 400, 4).astype(float)
+            lum = a[..., :3] @ (0.299, 0.587, 0.114)
+            dy = np.abs(np.diff(lum, axis=0))           # 垂直梯度
+            self.assertLess(float(dy.max()), 12.0,
+                            "%s 存在硬边(最大行间亮度跳变 %.1f)" % (wp, float(dy.max())))
+
     def test_new_keys_clamped(self):
         gp = self.glass.glass_params({"glass": {"opacity": 0.05, "fresnel": 9,
                                                 "radius": 99, "solid": "坏的",
