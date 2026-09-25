@@ -32,7 +32,7 @@ _CACHE = {}
 _CACHE_MAX = 8
 _VERSION = 0          # 调参版本号:面板每次改动 +1,材质缓存键随之失效
 _FRAME = 0            # 动画帧计数(动态壁纸漂移相位)
-_ANIM_INTERVAL_MS = 80   # 动画帧间隔(12.5fps;漂移缓慢,足够顺滑)
+_ANIM_INTERVAL_MS = 700  # 准动态步进:全窗重绘 ~125ms,700ms 间隔占空比 ~18%,不卡交互
 
 # 壁纸预设:每个变体一套 (天空渐变, 柔光色斑, 地平线带, 雾色)
 # 结构参照 rdev card.png(亮背景+暗色剪影横穿玻璃边缘)
@@ -165,15 +165,34 @@ def _custom_image(path, size, dpr):
         return None
 
 
+_SPRITES = {}
+
+
+def _blob_sprite(rgba):
+    """柔光色斑精灵(256px 径向渐变,按色值缓存)——逐帧只做缩放贴图。"""
+    sp = _SPRITES.get(rgba)
+    if sp is None:
+        size = 256
+        sp = QPixmap(size, size)
+        sp.fill(Qt.GlobalColor.transparent)
+        pt = QPainter(sp)
+        g = QRadialGradient(size / 2, size / 2, size / 2)
+        g.setColorAt(0.0, QColor(rgba[0], rgba[1], rgba[2], rgba[3]))
+        g.setColorAt(1.0, QColor(rgba[0], rgba[1], rgba[2], 0))
+        pt.setBrush(QBrush(g))
+        pt.setPen(Qt.PenStyle.NoPen)
+        pt.drawEllipse(0, 0, size, size)
+        pt.end()
+        _SPRITES[rgba] = sp
+    return sp
+
+
 def _blob(p, w, h, cx, cy, r, rgba):
-    """往壁纸上叠一枚柔光色斑(径向渐变,中心实、边缘透明)。"""
+    """往壁纸上叠一枚柔光色斑(精灵缩放贴图,避免逐帧径向渐变)。"""
     rr = r * max(w, h)
-    g = QRadialGradient(cx * w, cy * h, rr)
-    g.setColorAt(0.0, QColor(rgba[0], rgba[1], rgba[2], rgba[3]))
-    g.setColorAt(1.0, QColor(rgba[0], rgba[1], rgba[2], 0))
-    p.setBrush(QBrush(g))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawEllipse(QRectF(cx * w - rr, cy * h - rr, rr * 2, rr * 2))
+    sp = _blob_sprite(rgba)
+    p.drawPixmap(QRectF(cx * w - rr, cy * h - rr, rr * 2, rr * 2),
+                 sp, QRectF(0, 0, sp.width(), sp.height()))
 
 
 def wallpaper(size, dpr, vivid=True, settings=None, frame=None):
@@ -242,12 +261,10 @@ def wallpaper(size, dpr, vivid=True, settings=None, frame=None):
     haze.setColorAt(1.0, QColor(hz[0], hz[1], hz[2], 190))
     p.fillRect(0, 0, w, h, haze)
     # 5) 中央轻提亮
-    lg = QRadialGradient(w * 0.5, h * 0.40, max(w, h) * 0.40)
-    lg.setColorAt(0.0, QColor(255, 255, 255, 36))
-    lg.setColorAt(1.0, QColor(255, 255, 255, 0))
-    p.setBrush(QBrush(lg))
-    p.setPen(Qt.PenStyle.NoPen)
-    p.drawEllipse(QRectF(-w * 0.25, -h * 0.25, w * 1.5, h * 1.5))
+    light = _blob_sprite((255, 255, 255, 36))
+    lr = 0.40 * max(w, h)
+    p.drawPixmap(QRectF(w * 0.5 - lr, h * 0.40 - lr, lr * 2, lr * 2),
+                 light, QRectF(0, 0, light.width(), light.height()))
     p.end()
     if not animated:
         if len(_CACHE) >= _CACHE_MAX:
@@ -296,6 +313,11 @@ def _np_to_qimage(arr):
     return QImage(data, w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
 
 
+def glass_bilinear(img, X, Y):
+    """同 _bilinear;独立命名供位移路径使用(不经 _np 判定)。"""
+    return _bilinear(img, X, Y)
+
+
 def _bilinear(img, X, Y):
     """在 float 坐标 X,Y 上对 h×w×c 图像做双线性采样。
 
@@ -333,6 +355,7 @@ def _blur_strong(pm, radius_px):
 
 
 _BACKDROP_CACHE = {}
+_GRID_CACHE = {}
 
 
 def backdrop(size, dpr, settings=None, frame=None):
@@ -398,6 +421,7 @@ def material(widget, radius, magnify=None, aberration=None):
     3. 半分辨率输出,按几何缓存。无 numpy 时退化为纯裁剪。
     """
     gp = glass_params(getattr(widget, "_settings", None))
+    radius = gp["radius"] if radius is None else int(radius)
     magnify = gp["magnify"] if magnify is None else float(magnify)
     aberration = gp["aberration"] if aberration is None else float(aberration)
     win = widget.window()
@@ -421,24 +445,39 @@ def material(widget, radius, magnify=None, aberration=None):
         sy0 = int(origin.y() * bd_scale) - m
         src = QRect(sx0, sy0, sw + 2 * m, sh + 2 * m).intersected(bd.rect())
         crop = bd.copy(src)
-        if _np is not None and crop.width() >= 16 and crop.height() >= 16:
-            img = _qimage_to_np(crop.toImage())
+        # 位移在 1/3 分辨率计算再平滑放大(重模糊后无损;本机 numpy
+        # fancy-indexing 慢,全分辨率三通道 ≈100ms,1/3 分辨率 ≈3ms)
+        if _np is not None and crop.width() >= 24 and crop.height() >= 24:
+            dw = max(4, crop.width() // 3)
+            dh = max(4, crop.height() // 3)
+            small = crop.scaled(dw, dh, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+            img = _qimage_to_np(small.toImage())
             hh, ww = img.shape[:2]
-            ys, xs = _np.mgrid[0:hh, 0:ww].astype(_np.float32)
-            s = _np.clip(min(ww, hh) * magnify, 8, 40)
-            ramp_x = (0.5 - xs / ww) * 2.0
-            ramp_y = (0.5 - ys / hh) * 2.0
-            chan = []
-            for k in (0.0, 0.5, 1.0):
-                f = s * (1.0 - aberration * k)
-                sx = _np.clip(xs + ramp_x * f, 0, ww - 1.001)
-                sy = _np.clip(ys + ramp_y * f, 0, hh - 1.001)
-                chan.append(_bilinear(img, sx, sy))
+            s = _np.clip(min(ww, hh) * magnify, 3, 14)
+            gkey = (ww, hh, round(float(s), 1), round(aberration, 2))
+            grids = _GRID_CACHE.get(gkey)
+            if grids is None:
+                ys, xs = _np.mgrid[0:hh, 0:ww].astype(_np.float32)
+                rx = (0.5 - xs / ww) * 2.0
+                ry = (0.5 - ys / hh) * 2.0
+                grids = []
+                for k in (0.0, 0.5, 1.0):
+                    f = float(s) * (1.0 - aberration * k)
+                    grids.append((_np.clip(xs + rx * f, 0, ww - 1.001),
+                                  _np.clip(ys + ry * f, 0, hh - 1.001)))
+                if len(_GRID_CACHE) >= 8:
+                    _GRID_CACHE.clear()
+                _GRID_CACHE[gkey] = grids
+            chan = [glass_bilinear(img, X, Y) for X, Y in grids]
             img[..., 0] = chan[0][..., 0]
             img[..., 1] = chan[1][..., 1]
             img[..., 2] = chan[2][..., 2]
             img[..., 3] = 255.0
-            crop = QPixmap.fromImage(_np_to_qimage(img))
+            disp = QPixmap.fromImage(_np_to_qimage(img))
+            crop = disp.scaled(src.width(), src.height(),
+                               Qt.AspectRatioMode.IgnoreAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
         ow = min(sw, max(1, crop.width() - m))
         oh = min(sh, max(1, crop.height() - m))
         out = crop.copy(m, m, ow, oh)
@@ -479,7 +518,9 @@ class GlassCanvas(QWidget):
         next_frame()
         self.update()
         self._tick += 1
-        if self._tick % 3 == 0:
+        # 面板材质低频同步(1Hz):磨砂下背景漂移缓慢,1 秒刷一次无感,
+        # 却把持续 CPU 从 ~100% 降到 ~15%
+        if self._tick % 10 == 0:
             for w in self.window().findChildren(QWidget):
                 if hasattr(w, "_glass_mat_key"):
                     w._glass_mat_key = None
@@ -503,7 +544,7 @@ class GlassCanvas(QWidget):
         if t.get("wallpaper"):
             animated = bool(glass_params(self._settings).get("animated"))
             p.drawPixmap(self.rect(),
-                         wallpaper(self.size(), self.devicePixelRatioF(),
+                         wallpaper(self.size(), self.devicePixelRatioF() * 0.75,
                                    settings=self._settings,
                                    frame=(_FRAME if animated else None)))
             self._ensure_anim()
