@@ -7,7 +7,7 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtWidgets import QApplication, QWidget
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 
 
 class TestGlassMaterial(unittest.TestCase):
@@ -128,6 +128,24 @@ class TestGlassParams(unittest.TestCase):
         wl = float((wa[150:250, 250:350, :3] @ (0.299, 0.587, 0.114)).mean())
         bl = float((ba[75:125, 125:175, :3] @ (0.299, 0.587, 0.114)).mean())
         self.assertGreaterEqual(bl, wl)
+
+    def test_material_pulls_from_shared_backdrop(self):
+        s = {"theme": "液态玻璃", "glass": {"wp": "极光", "animated": False}}
+        self.glass._CACHE.clear()
+        self.glass._BACKDROP_CACHE.clear()
+        self.glass.backdrop(QSize(800, 600), 1.0, settings=s)
+        panel = QWidget(self.host)
+        panel._settings = s
+        panel.setGeometry(100, 100, 300, 200)
+        self.host.show()
+        self.app.processEvents()
+        mat = self.glass.material(panel, 12).toImage()
+        # 材质中心应来自 backdrop 中心同区域(位移小,颜色接近)
+        b = self.glass._BACKDROP_CACHE[
+            tuple(sorted(self.glass._BACKDROP_CACHE.keys())[-1])
+        ].toImage().pixelColor(125, 100).getRgb()[:3]
+        m = mat.pixelColor(mat.width() // 2, mat.height() // 2).getRgb()[:3]
+        self.assertLessEqual(sum(abs(a - c) for a, c in zip(b, m)), 60)
 
     def test_new_keys_clamped(self):
         gp = self.glass.glass_params({"glass": {"opacity": 0.05, "fresnel": 9,

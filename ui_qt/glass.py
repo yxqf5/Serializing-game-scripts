@@ -406,88 +406,67 @@ def backdrop(size, dpr, settings=None, frame=None):
     return out
 
 
-def material(widget, radius, blur_px=None, saturate=None, magnify=None,
-             aberration=None):
+def material(widget, radius, magnify=None, aberration=None):
+    """面板玻璃材质 = 从共享磨砂层 backdrop() 裁剪 + 每面透镜位移/色散。
+
+    模糊/饱和/提亮已整窗烘焙一次(backdrop),本函数只做:
+    1. 在 backdrop 上裁出面板足迹(含位移出血 margin);
+    2. 全域线性斜坡位移(rdev standard 等价)+ RGB 三通道色散;
+    3. 半分辨率输出,按几何缓存。无 numpy 时退化为纯裁剪。
+    """
     gp = glass_params(getattr(widget, "_settings", None))
-    blur_px = gp["blur"] if blur_px is None else float(blur_px)
-    saturate = gp["saturate"] if saturate is None else float(saturate)
     magnify = gp["magnify"] if magnify is None else float(magnify)
     aberration = gp["aberration"] if aberration is None else float(aberration)
-    frame = current_frame()
-    """面板后方的液态玻璃材质 → QPixmap(物理像素,已设 DPR)。
-
-    rdev/liquid-glass-react standard 模式等价(源码逆向结论):
-    1. 采样面板足迹(含模糊出血 margin);
-    2. blur(~10px 等效)+ saturate(140%)——玻璃比背景更亮更艳靠这两步,
-       不叠任何白色;
-    3. 全域线性斜坡位移(rdev standard 贴图 R255→0/B255→0 的线性 ramp,
-       负 scale → 采样坐标向中心收敛 = 均匀放大透镜,边缘因 clamp 弯折;
-       贴图的"边缘掩码"在原库中实际失效,位移作用于全域);
-    4. RGB 三通道位移量错位 ±aberration 产生色散;
-    5. 半分辨率计算 + 按几何缓存;无 numpy 时退化为纯模糊玻璃。
-    """
     win = widget.window()
     dpr = widget.devicePixelRatioF()
     origin = widget.mapTo(win, QPoint(0, 0))
-    # 材质是模糊的:位置按 8px 网格吸附,滚动/微动不至于每像素重算
-    gx = origin.x() // 8 * 8
-    gy = origin.y() // 8 * 8
+    bd_scale = dpr * 0.5
+    gx, gy = origin.x() // 8 * 8, origin.y() // 8 * 8
     key = ("mat", _VERSION, _FRAME, gp["wp"], gx, gy,
            widget.width(), widget.height(), round(dpr, 2), int(radius))
     pm = getattr(widget, "_glass_mat", None)
     if pm is not None and getattr(widget, "_glass_mat_key", None) == key:
         return pm
-
-    scale = dpr * 0.5                     # 半分辨率(玻璃是模糊的)
-    w = max(4, int(widget.width() * scale))
-    h = max(4, int(widget.height() * scale))
-    src = wallpaper(win.size(), dpr,
-                   settings=getattr(widget, "_settings", None),
-                   frame=(_FRAME if gp.get("animated") else None))
-
-    # 1) 足迹采样 + 模糊出血 margin(margin 只为模糊边缘不发黑)
-    m = int(blur_px * dpr * 0.5) + 2
-    sr = (QRectF(origin.x() * dpr - m, origin.y() * dpr - m,
-                 widget.width() * dpr + 2 * m, widget.height() * dpr + 2 * m)
-          .intersected(QRectF(src.rect()))
-          .adjusted(0.5, 0.5, -0.5, -0.5).toAlignedRect().intersected(src.rect()))
-    region = _blur(src.copy(sr), blur_px * dpr * 0.5)
-    arr = None
-    if _np is not None:
-        arr = _qimage_to_np(region.toImage())
-        lum = (arr[..., 0] * 0.299 + arr[..., 1] * 0.587 + arr[..., 2] * 0.114)[..., None]
-        arr = lum + (arr - lum) * saturate
-        arr[..., 3] = 255.0
-
-    mo = int(m * scale)
-    out = QPixmap.fromImage(_np_to_qimage(arr)) if arr is not None else region
-    out = out.scaled(w + 2 * mo, h + 2 * mo,
-                     Qt.AspectRatioMode.IgnoreAspectRatio,
-                     Qt.TransformationMode.SmoothTransformation)
-    out = out.copy(mo, mo, w, h)          # 裁出足迹:位移在足迹内采样并 clamp
-
-    # 2) 全域线性透镜位移 + 三通道色散(numpy)
-    if _np is not None and w >= 16 and h >= 16:
-        img = _qimage_to_np(out.toImage())
-        hh, ww = img.shape[:2]
-        ys, xs = _np.mgrid[0:hh, 0:ww].astype(_np.float32)
-        # rdev standard 等价:off = strength·(ramp),ramp ∈ [+1,-1] 线性斜坡
-        s = _np.clip(min(ww, hh) * magnify, 8, 40)     # 半程位移(半分辨率 px)
-        ramp_x = (0.5 - xs / ww) * 2.0                 # 左 +1 → 右 -1
-        ramp_y = (0.5 - ys / hh) * 2.0                 # 上 +1 → 下 -1
-        chan = []
-        for k in (0.0, 0.5, 1.0):                      # R/G/B 相对位移系数
-            f = s * (1.0 - aberration * k)
-            sx = _np.clip(xs + ramp_x * f, 0, ww - 1.001)
-            sy = _np.clip(ys + ramp_y * f, 0, hh - 1.001)
-            chan.append(_bilinear(img, sx, sy))
-        img[..., 0] = chan[0][..., 0]
-        img[..., 1] = chan[1][..., 1]
-        img[..., 2] = chan[2][..., 2]
-        img[..., 3] = 255.0
-        out = QPixmap.fromImage(_np_to_qimage(img))
-
-    out.setDevicePixelRatio(scale)
+    try:
+        bd = backdrop(win.size(), dpr, settings=widget._settings,
+                      frame=(_FRAME if gp.get("animated") else None))
+        sw = max(4, int(widget.width() * bd_scale))
+        sh = max(4, int(widget.height() * bd_scale))
+        # 位移出血:透镜最大偏移(短边×magnify,clamp 8-40)+2px
+        m = int(min(max(min(sw, sh) * magnify, 8.0), 40.0)) + 2
+        sx0 = int(origin.x() * bd_scale) - m
+        sy0 = int(origin.y() * bd_scale) - m
+        src = QRect(sx0, sy0, sw + 2 * m, sh + 2 * m).intersected(bd.rect())
+        crop = bd.copy(src)
+        if _np is not None and crop.width() >= 16 and crop.height() >= 16:
+            img = _qimage_to_np(crop.toImage())
+            hh, ww = img.shape[:2]
+            ys, xs = _np.mgrid[0:hh, 0:ww].astype(_np.float32)
+            s = _np.clip(min(ww, hh) * magnify, 8, 40)
+            ramp_x = (0.5 - xs / ww) * 2.0
+            ramp_y = (0.5 - ys / hh) * 2.0
+            chan = []
+            for k in (0.0, 0.5, 1.0):
+                f = s * (1.0 - aberration * k)
+                sx = _np.clip(xs + ramp_x * f, 0, ww - 1.001)
+                sy = _np.clip(ys + ramp_y * f, 0, hh - 1.001)
+                chan.append(_bilinear(img, sx, sy))
+            img[..., 0] = chan[0][..., 0]
+            img[..., 1] = chan[1][..., 1]
+            img[..., 2] = chan[2][..., 2]
+            img[..., 3] = 255.0
+            crop = QPixmap.fromImage(_np_to_qimage(img))
+        ow = min(sw, max(1, crop.width() - m))
+        oh = min(sh, max(1, crop.height() - m))
+        out = crop.copy(m, m, ow, oh)
+        out.setDevicePixelRatio(bd_scale)
+    except Exception:
+        import traceback
+        traceback.print_exc()   # 材质失败必须留痕(曾静默回退三版)
+        out = QPixmap(max(4, int(widget.width() * bd_scale)),
+                      max(4, int(widget.height() * bd_scale)))
+        out.setDevicePixelRatio(bd_scale)
+        out.fill(QColor(250, 248, 252, 235))
     widget._glass_mat_key = key
     widget._glass_mat = out
     return out
