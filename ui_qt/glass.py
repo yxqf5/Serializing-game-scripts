@@ -91,6 +91,7 @@ _GLASS_DEFAULTS = {
     "aberration": 0.12, # 色差(三通道错位)
     "tint": 30,         # 白染 alpha(辅助)
     "opacity": 1.0,     # 玻璃透明度(材质绘制不透明度,越低越透)
+    "bright": 0.08,     # 磨砂提亮(玻璃恒比背景亮一档)
     "fresnel": 1.0,     # 菲涅尔高光强度(棱边高光倍率)
     "radius": 12,       # 圆角大小(逻辑 px,>=短边一半即为胶囊)
     "wp": "极光",        # 背景:极光/落日金/青雾/图片/纯色
@@ -116,6 +117,7 @@ def glass_params(settings):
         gp["opacity"] = max(0.30, min(1.0, float(gp["opacity"])))
         gp["fresnel"] = max(0.0, min(2.0, float(gp["fresnel"])))
         gp["radius"] = int(max(0, min(36, int(gp["radius"]))))
+        gp["bright"] = max(0.0, min(0.2, float(gp.get("bright", 0.08))))
         c = QColor(str(gp["solid"]))
         gp["solid"] = c.name() if c.isValid() else _GLASS_DEFAULTS["solid"]
         gp["animated"] = bool(gp.get("animated", True))
@@ -331,6 +333,77 @@ def _bilinear(img, X, Y):
     c11 = img[y0 + 1, x0 + 1]
     return (c00 * (1 - fx) * (1 - fy) + c10 * fx * (1 - fy) +
             c01 * (1 - fx) * fy + c11 * fx * fy)
+
+
+def _blur_strong(pm, radius_px):
+    """重度模糊:3 组下采样-上采样 ping-pong(6 次平滑缩放,≈高斯)。"""
+    f = max(2, int(round(radius_px / 3)))
+    cur = pm
+    for _ in range(3):
+        small = cur.scaled(max(1, cur.width() // f), max(1, cur.height() // f),
+                           Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        cur = small.scaled(pm.width(), pm.height(),
+                           Qt.AspectRatioMode.IgnoreAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+    return cur
+
+
+_BACKDROP_CACHE = {}
+
+
+def backdrop(size, dpr, settings=None, frame=None):
+    """整窗共享磨砂层:壁纸 → 重模糊 → 提饱和 → 提亮,每帧一次,
+    所有玻璃面从本层裁剪取用(替代"每面各跑一遍全管线")。
+    物理分辨率 = size × dpr×0.5(磨砂无细节,半分辨率无损)。"""
+    gp = glass_params(settings)
+    animated = frame is not None
+    variant = gp["wp"]
+    ckey = ""
+    if not animated and variant == "图片" and gp.get("custom"):
+        try:
+            ckey = "%s:%d" % (os.path.abspath(gp["custom"]),
+                              int(os.path.getmtime(gp["custom"])))
+        except Exception:
+            ckey = gp["custom"]
+    key = (int(size.width()), int(size.height()), round(dpr, 2),
+           variant, ckey, gp["solid"], _VERSION, int(frame) if animated else -1)
+    pm = _BACKDROP_CACHE.get(key)
+    if pm is not None:
+        return pm
+    try:
+        if variant == "纯色":
+            c = QColor(gp["solid"])
+            r = int(c.red() + (255 - c.red()) * gp["bright"])
+            g = int(c.green() + (255 - c.green()) * gp["bright"])
+            b = int(c.blue() + (255 - c.blue()) * gp["bright"])
+            out = QPixmap(int(size.width() * dpr * 0.5),
+                          int(size.height() * dpr * 0.5))
+            out.setDevicePixelRatio(dpr * 0.5)
+            out.fill(QColor(r, g, b))
+        else:
+            wall = wallpaper(size, dpr * 0.5, settings=settings,
+                             frame=(frame if animated else None))
+            out = _blur_strong(wall, gp["blur"] * dpr * 0.5)
+            if _np is not None:
+                arr = _qimage_to_np(out.toImage())
+                lum = (arr[..., 0] * 0.299 + arr[..., 1] * 0.587 +
+                       arr[..., 2] * 0.114)[..., None]
+                arr = lum + (arr - lum) * gp["saturate"]
+                arr = arr + (255.0 - arr) * gp["bright"]
+                arr[..., 3] = 255.0
+                out = QPixmap.fromImage(_np_to_qimage(arr))
+    except Exception:
+        import traceback
+        traceback.print_exc()   # 静默回退曾掩盖画布缺失,必须留痕
+        out = QPixmap(int(size.width() * dpr * 0.5),
+                      int(size.height() * dpr * 0.5))
+        out.setDevicePixelRatio(dpr * 0.5)
+        out.fill(QColor("#EDEAF4"))
+    if len(_BACKDROP_CACHE) >= 3:
+        _BACKDROP_CACHE.clear()
+    _BACKDROP_CACHE[key] = out
+    return out
 
 
 def material(widget, radius, blur_px=None, saturate=None, magnify=None,

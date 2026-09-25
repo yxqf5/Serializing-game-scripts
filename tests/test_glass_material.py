@@ -104,6 +104,31 @@ class TestGlassParams(unittest.TestCase):
         self.assertEqual(panel._glass_mat_key[1], self.glass._VERSION)
 
 
+    def test_backdrop_shared_cache_and_softening(self):
+        import numpy as np
+        from PySide6.QtCore import QSize
+        s = {"theme": "液态玻璃", "glass": {"wp": "极光", "bright": 0.08}}
+        self.glass._CACHE.clear()
+        self.glass._BACKDROP_CACHE.clear()
+        wall = self.glass.wallpaper(QSize(600, 400), 1.0, settings=s)   # 600×400 物理
+        bd1 = self.glass.backdrop(QSize(600, 400), 1.0, settings=s)
+        bd2 = self.glass.backdrop(QSize(600, 400), 1.0, settings=s)
+        self.assertIs(bd1, bd2)                    # 共享缓存命中
+        self.assertEqual(bd1.width(), 300)         # 0.5 分辨率烘焙
+        wa = np.asarray(wall.toImage().constBits(), dtype=np.uint8)            .reshape(wall.toImage().bytesPerLine(), -1)[:, :600*4].reshape(400, 600, 4).astype(float)
+        ba = np.asarray(bd1.toImage().constBits(), dtype=np.uint8)            .reshape(bd1.toImage().bytesPerLine(), -1)[:, :300*4].reshape(200, 300, 4).astype(float)
+        # 饱和提升生效:色斑区平均饱和度(max-min)≥ 壁纸同区 ×1.15
+        # (注:硬边检测放在 Task 3 删除地平线带之后——现阶段带边缘必然有梯度)
+        wsat = (wa[130:200, 200:340, :3].max(axis=2) -
+                wa[130:200, 200:340, :3].min(axis=2)).mean()
+        bsat = (ba[65:100, 100:170, :3].max(axis=2) -
+                ba[65:100, 100:170, :3].min(axis=2)).mean()
+        self.assertGreaterEqual(float(bsat), float(wsat) * 1.15)
+        # 提亮生效:backdrop 中心区平均亮度 ≥ 壁纸同区
+        wl = float((wa[150:250, 250:350, :3] @ (0.299, 0.587, 0.114)).mean())
+        bl = float((ba[75:125, 125:175, :3] @ (0.299, 0.587, 0.114)).mean())
+        self.assertGreaterEqual(bl, wl)
+
     def test_new_keys_clamped(self):
         gp = self.glass.glass_params({"glass": {"opacity": 0.05, "fresnel": 9,
                                                 "radius": 99, "solid": "坏的",
