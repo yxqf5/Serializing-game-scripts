@@ -123,6 +123,7 @@ class GlassTunePanel(GlassCard):
             ("透明度", 30, 100, "opacity", lambda x: "%d%%" % x),
             ("菲涅尔", 0, 200, "fresnel", lambda x: "%d%%" % x),
             ("圆角", 0, 36, "radius", lambda x: "%d px" % x),
+            ("亮度", 0, 20, "bright", lambda x: "%d%%" % x),
         )
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -173,7 +174,7 @@ class GlassTunePanel(GlassCard):
             return int(round(v))
         if key == "opacity":
             return int(round(v * 100))
-        if key in ("fresnel", "magnify", "aberration"):
+        if key in ("fresnel", "magnify", "aberration", "bright"):
             return int(round(v * 100))
         return int(v)
 
