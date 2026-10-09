@@ -32,6 +32,12 @@ class StubWatcher:
     def has_pending_evidence(self):
         return self._pending
 
+    def has_done_evidence(self):
+        return False
+
+    def idle_seconds(self):
+        return 0.0
+
     def finish(self):
         return {"daily_done": [], "daily_pending": ["任务启动失败: 未找到窗口"] if self._pending else [],
                 "stamina": [], "truncated": {}, "task_status": self._status}

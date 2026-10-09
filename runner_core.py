@@ -56,6 +56,11 @@ TASK_UNKNOWN = "unknown"
 # （2026-09-16 实测挂了 3 小时）。按任务配置 max_run_min 覆盖。
 DEFAULT_MAX_RUN_MIN = 120
 
+# 日志出现完成证据后，脚本日志再静默该分钟数即视为「跑完没收尾」（脚本
+# 不关游戏/不退自身，如 March7th 2026-10-04 起跑完不再关闭游戏），等待循环
+# 自动关闭脚本与游戏进程继续队列。按任务配置 idle_close_min 覆盖，0=关闭。
+DEFAULT_IDLE_CLOSE_MIN = 5
+
 # 游戏服务器每日重置时刻（凌晨 4 点）：4 点前属于上一个服务器日
 DAILY_RESET_HOUR = 4
 
@@ -572,19 +577,22 @@ class Runner:
         tick = watcher.poll if watcher else None
 
         if wait_mode == "helper":
-            # 等助手自己退出。四道兜底防「脚本失败后常驻不退」拖死整个队列：
+            # 等助手自己退出。五道兜底防「脚本失败后常驻不退」拖死整个队列：
             #   (a) 总时长超 max_run_min（默认 DEFAULT_MAX_RUN_MIN 分钟）
             #   (b) 日志出现失败证据且任务开启 abort_on_pending → 立即收尾
             #   (c) 整轮运行总时长到 queue_timeout_min → 立即收尾并结束本轮
             #   (d) 日志出现完成证据且任务开启 finish_on_done → 立即收尾
             #      （MaaEnd 跑完不自动退出，等它退出纯浪费）
+            #   (e) 日志有完成证据且已 idle_close_min 分钟无新输出（默认 5
+            #      分钟）→ 自动收尾（脚本跑完没收尾，如不退自身/不关游戏）
             self._stage("waiting", "等待助手运行完成", **event_base)
             self._tlog("[等待] 等待助手运行完成并自动退出...")
             wait_result = self._wait_until_all_gone(
                 helper_procs, on_tick=tick, timeout_min=self._max_run_min(p),
                 abort_on_pending=bool(p.get("abort_on_pending")),
                 watcher=watcher,
-                finish_on_done=bool(p.get("finish_on_done")))
+                finish_on_done=bool(p.get("finish_on_done")),
+                idle_close_min=self._idle_close_min(p))
             stopped = self._stopped()
             self._handle_wait_anomaly(p, wait_result, stopped)
             task_status = self._report_task_result(p, watcher) or TASK_UNKNOWN
@@ -625,10 +633,16 @@ class Runner:
                 game_procs, on_tick=tick, timeout_min=self._max_run_min(p),
                 abort_on_pending=bool(p.get("abort_on_pending")),
                 watcher=watcher,
-                finish_on_done=bool(p.get("finish_on_done")))
+                finish_on_done=bool(p.get("finish_on_done")),
+                idle_close_min=self._idle_close_min(p))
             stopped = self._stopped()
-            if wait_result == "done" and not stopped:
-                self._tlog("[提示] 脚本日志已报告任务完成，结束等待并关闭游戏。")
+            if wait_result in ("done", "idle_done") and not stopped:
+                if wait_result == "idle_done":
+                    self._tlog("[提示] 脚本日志已报告任务完成，且已 %d 分钟无新日志，"
+                               "自动关闭游戏与助手进程，继续后续任务。"
+                               % int(round(self._idle_close_min(p))))
+                else:
+                    self._tlog("[提示] 脚本日志已报告任务完成，结束等待并关闭游戏。")
                 for gp in game_procs:
                     if _tasklist_running(gp):
                         _kill(gp, self._tlog, label="游戏")
@@ -923,20 +937,36 @@ class Runner:
             value = 0.0
         return value if value > 0 else DEFAULT_MAX_RUN_MIN
 
+    @staticmethod
+    def _idle_close_min(p):
+        """完成证据出现后日志静默多久自动收尾（分钟，支持小数）：
+        idle_close_min 配置优先，否则 DEFAULT_IDLE_CLOSE_MIN；显式 0 = 关闭
+        该判定（日志仍有新输出时永远不会触发，可放心保持默认开启）。"""
+        try:
+            value = float(p.get("idle_close_min", -1))
+        except (TypeError, ValueError):
+            value = -1.0
+        return DEFAULT_IDLE_CLOSE_MIN if value < 0 else value
+
     def _handle_wait_anomaly(self, p, wait_result, stopped):
         """helper 模式等待异常（超时/失败证据/完成证据）时的提示与清理。
 
-        脚本助手还挂着（超时）、已确认失败或已确认完成但常驻不退时，
-        把助手和游戏都收掉，后续任务才能正常串行，而不是被常驻脚本拖到天亮。
+        脚本助手还挂着（超时）、已确认失败、已确认完成但常驻不退、或已
+        完成且长时间无新日志时，把助手和游戏都收掉，后续任务才能正常
+        串行，而不是被常驻脚本拖到天亮。
         """
         if stopped or wait_result not in ("timeout", "queue_timeout", "failed",
-                                          "done"):
+                                          "done", "idle_done"):
             return
         if wait_result == "failed":
             self._tlog("[警告] 脚本日志已报告任务失败，结束等待并清理进程。",
                        level=LEVEL_WARN)
         elif wait_result == "done":
             self._tlog("[提示] 脚本日志已报告任务完成，结束等待并清理常驻进程。")
+        elif wait_result == "idle_done":
+            self._tlog("[提示] 脚本日志已报告任务完成且已 %d 分钟无新日志，"
+                       "结束等待并清理常驻进程。"
+                       % int(round(self._idle_close_min(p))))
         elif wait_result == "queue_timeout":
             self._tlog("[警告] 本次运行总时长已达上限（%s），强制收尾当前任务。"
                        % self._queue_cap_text(), level=LEVEL_WARN)
@@ -969,11 +999,13 @@ class Runner:
 
     def _wait_until_all_gone(self, procs, on_tick=None, timeout_min=None,
                              abort_on_pending=False, watcher=None,
-                             finish_on_done=False):
+                             finish_on_done=False, idle_close_min=None):
         """等待进程全部消失，返回等待结局：
         "gone"（正常退出）/ "stopped"（用户停止）/ "timeout"（超过
         timeout_min 分钟）/ "queue_timeout"（整轮运行总时长到上限）/
         "done"（日志出现完成证据且 finish_on_done 开启，脚本常驻不退）/
+        "idle_done"（日志有完成证据且已 idle_close_min 分钟无新输出：
+        脚本跑完没收尾——不关游戏/不退自身，等它纯浪费整轮预算）/
         "failed"（脚本日志出现失败证据且 abort_on_pending 开启）。
 
         timeout_min 为空时保持旧行为（无限等）；失败证据判定需要
@@ -994,6 +1026,10 @@ class Runner:
             if (finish_on_done and watcher is not None
                     and watcher.has_done_evidence()):
                 return "done"
+            if (idle_close_min and watcher is not None
+                    and watcher.has_done_evidence()
+                    and watcher.idle_seconds() >= idle_close_min * 60):
+                return "idle_done"
             if self._queue_timeout_expired():
                 return "queue_timeout"
             if (abort_on_pending and watcher is not None

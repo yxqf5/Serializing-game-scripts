@@ -262,6 +262,7 @@ class ScriptLogWatcher:
         self._pending = b""     # 上次 poll 未解完的多字节尾部
         self._partial = ""      # 上次 poll 未写完（无换行结尾）的半行
         self._identity = None   # Windows 文件身份（卷序列号+文件索引），识别替换
+        self._last_activity = None  # 最后一次读到新内容的时间（供执行引擎判静默）
         self._daily_done = []
         self._daily_pending = []
         self._stamina = []
@@ -297,6 +298,8 @@ class ScriptLogWatcher:
         self._identity = None
         # 本次运行开始的墙钟时刻：轮转跟随只认这之后创建的文件
         self._started_at = time.time()
+        # 静默计时锚点：从启动起算，读到新内容时刷新
+        self._last_activity = self._started_at
         if self.path:
             try:
                 self._offset = os.path.getsize(self.path)
@@ -352,6 +355,9 @@ class ScriptLogWatcher:
         except OSError:
             return
         self._offset += len(data)
+        if data:
+            # 有新内容即刷新静默计时（轮转从头读也算新内容）
+            self._last_activity = time.time()
         if self._pending:
             data = self._pending + data
         text, self._pending = _decode_incremental(data, self._encodings())
@@ -411,6 +417,16 @@ class ScriptLogWatcher:
         就没必要再空等它退出。
         """
         return bool(self._daily_done)
+
+    def idle_seconds(self):
+        """距脚本日志最后一次新增内容的秒数（尚未 start 过时返回 0）。
+
+        供执行引擎判定「完成证据已出现 + 日志长时间静默」：脚本跑完了
+        却没收尾（不关游戏/不退自身）时，等待循环据此自动收尾。
+        """
+        if self._last_activity is None:
+            return 0.0
+        return max(0.0, time.time() - self._last_activity)
 
     def finish(self):
         """

@@ -177,7 +177,8 @@
           "abort_on_pending": true,
           "daily_done_patterns": [
             "收尾任务已提交",
-            "kind: tasks-completed"
+            "kind: tasks-completed",
+            "收到停止自身请求"
           ],
           "daily_pending_patterns": [
             "任务启动失败",
@@ -192,7 +193,7 @@
             "MaaEnd：任务末尾添加后置「结束进程 Endfield.exe」+「退出 MaaEnd」",
             "编辑页高级选项：前置程序填终末地游戏本体 Endfield.exe（MaaEnd 自身启动游戏有 bug）"
           ],
-          "notes": "MaaEnd 无法自行开游戏：助手先启动 Endfield.exe，等 90 秒（冷启动窗口建立较慢）再启动 MaaEnd，等它自己退出；日志出现「任务启动失败」时立即收尾，不无限等待。",
+          "notes": "MaaEnd 无法自行开游戏：助手先启动 Endfield.exe，等 90 秒（冷启动窗口建立较慢）再启动 MaaEnd，等它自己退出；日志出现「任务启动失败」时立即收尾，不无限等待。完成证据含旧版「收尾任务已提交」/「kind: tasks-completed」与新版（v2.31+）「收到停止自身请求」（任务队列末尾「退出 MaaEnd」触发的自停）。",
           "finish_on_done": true
         }
       ]

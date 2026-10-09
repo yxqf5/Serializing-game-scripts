@@ -448,5 +448,43 @@ class TestDoneEvidence(unittest.TestCase):
         self.assertFalse(w.has_pending_evidence())
 
 
+class TestIdleTracking(unittest.TestCase):
+    """idle_seconds：距最后一次读到新内容的秒数（供执行引擎判「跑完静默」）。"""
+
+    def test_anchored_at_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.log")
+            _write_gbk(p, "旧内容\n")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="gbk")
+            self.assertEqual(w.idle_seconds(), 0.0)  # 尚未 start
+            w.start()
+            self.assertLess(w.idle_seconds(), 5.0)
+
+    def test_new_output_resets_idle(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.log")
+            _write_gbk(p, "旧内容\n")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="gbk",
+                                    daily_done_patterns=["每日实训已完成"])
+            w.start()
+            # 模拟已静默 400 秒
+            w._last_activity -= 400
+            self.assertGreaterEqual(w.idle_seconds(), 400)
+            _append_gbk(p, "2026-10-08 08:45:22 | INFO | 每日实训已完成\n")
+            w.poll()
+            self.assertLess(w.idle_seconds(), 5.0)
+            self.assertTrue(w.has_done_evidence())
+
+    def test_poll_without_new_data_keeps_idle(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.log")
+            _write_gbk(p, "旧内容\n")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="gbk")
+            w.start()
+            w._last_activity -= 300
+            w.poll()  # 无新内容：静默计时不应被刷新
+            self.assertGreaterEqual(w.idle_seconds(), 300)
+
+
 if __name__ == "__main__":
     unittest.main()

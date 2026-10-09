@@ -153,6 +153,12 @@ class RewardStubWatcher:
     def has_pending_evidence(self):
         return False
 
+    def has_done_evidence(self):
+        return False
+
+    def idle_seconds(self):
+        return 0.0
+
     def finish(self):
         return {"daily_done": ["完成关键词"], "daily_pending": [],
                 "stamina": [], "truncated": {},
@@ -220,6 +226,9 @@ class DoneStubWatcher:
 
     def has_done_evidence(self):
         return True
+
+    def idle_seconds(self):
+        return 0.0  # 日志一直有新输出：不触发 idle 收尾
 
     def finish(self):
         return {"daily_done": ["kind: tasks-completed"], "daily_pending": [],

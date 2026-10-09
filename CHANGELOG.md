@@ -1,3 +1,16 @@
+## 2026-10-09 · 修复:完成+静默自动收尾(idle_close) + 终末地 v2.31 完成判定
+
+背景:①March7th 2026-10-04 起跑完后不再关闭游戏(日志不再有「游戏终止:StarRail」,10-01~03 每天都有、10-04 起消失),StarRail.exe 常驻,game 模式干等到整轮 120 分钟上限才强杀,10-05/07/08/09 四次全天首跑全部命中,每次白耗 88~113 分钟,其中三次把明日方舟和终末地挤出队列(「剩余任务不再运行」)。②终末地 MaaEnd 更新到 v2.31.0(10-05)后,任务队列末尾「退出 MaaEnd」任务触发自停,App 日志(debug\20*.log)改写「收到停止自身请求」+「kind: task-stopped」收场,旧完成关键词「收尾任务已提交」/「kind: tasks-completed」不再出现,10-05~10-09 连续 5 次误判「未完成」(maafw.log 里 DailyRewardStart 实际 Succeeded,奖励已领取)。
+
+### 实现
+
+- **idle_close 自动收尾**(log_watcher.py + runner_core.py):ScriptLogWatcher 新增 idle_seconds()——距最后一次读到新内容的秒数(poll 读到新字节即刷新,轮转从头读也算);_wait_until_all_gone 新增结局 "idle_done"(日志有完成证据 has_done_evidence 且已 idle_close_min 分钟无新输出,优先级:finish_on_done 之后、queue_timeout 之前)。game 模式自动关闭游戏+助手进程继续队列(提示「已报告任务完成，且已 5 分钟无新日志，自动关闭游戏与助手进程」);helper 模式经 _handle_wait_anomaly 清理常驻助手+游戏。默认 DEFAULT_IDLE_CLOSE_MIN=5 分钟全局生效,插件键 idle_close_min 可覆盖(0=关闭);游戏还在且日志仍有新输出时静默计时不断刷新,不会强关。星铁场景实测等效:08:45:55 日志静默 → 约 08:51 即收尾,不再拖到 10:13。
+- **终末地完成关键词**(plugins/5_明日方舟终末地.json + presets/catalog.json):daily_done_patterns 增加「收到停止自身请求」(v2.31+ 任务队列末尾「退出 MaaEnd」触发自停的专属行,手动停止走别的路径不写这行);旧关键词保留兼容旧版。finish_on_done 随之恢复生效。插件 json 改动经 refresh_pattern_fields 开跑前自动重读,无需重启助手。
+- 测试:+16 项(idle_seconds 锚点/刷新/无新数据不刷新;_idle_close_min 解析;idle_done 契约含 300 秒边界/finish_on_done 优先;game/helper 两模式端到端;日志活跃/无完成证据/idle_close_min=0 三种不触发),全量 **322 项**通过。
+
+---
+
+
 ## 2026-10-04 · 修复:重新打包发布 + 完成结论行带 📦
 
 背景:用户指出终末地仍未正常判定——根因是实际运行的是 09-29 22:14 打包的 exe,09-30 之后的代码(完成判定辅助/📦/finish_on_done/免重启同步)都没进包;且旧实例以管理员权限常驻,非提权进程无法结束它(此前的"进程不在"判断也因 GBK 输出配 UTF-8 grep 而误判)。
