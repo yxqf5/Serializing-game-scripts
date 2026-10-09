@@ -13,13 +13,40 @@ SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 LOG_DIR = os.path.join(BASE_DIR, "logs")
 DAILY_STATE_FILE = os.path.join(BASE_DIR, "daily_state.json")
 
-# 界面日志最多保留的行数(与旧版 LOG_VIEW_LINES 一致)
-LOG_VIEW_LINES = 600
+# 界面日志视图最多保留的行数(只影响上屏;复制/导出走 LogStore 全量,是另一回事)
+LOG_VIEW_LINES = 2000
 
 WAIT_MODE_LABELS = {
     "game": "等待游戏进程（助手跑完会关游戏）",
     "helper": "等待助手自己退出（如 MAA／模拟器类）",
 }
+
+# 开跑前从磁盘重读的插件字段:日志关键词/兜底开关只影响运行行为、不涉及
+# 界面显示,同步一次即可让外部(或手动)修改 json 后无需重启助手
+RUNTIME_PATTERN_KEYS = (
+    "daily_done_patterns", "daily_pending_patterns", "stamina_patterns",
+    "reward_patterns", "abort_on_pending", "finish_on_done", "max_run_min",
+)
+
+
+def refresh_pattern_fields(plugins: list) -> None:
+    """从磁盘重读插件的日志关键词/兜底字段，覆盖内存中的同名值。
+
+    助手常驻等定时任务，运行期间插件 json 可能被外部更新；单个插件
+    读取失败或字段缺失时保留内存值（显示类字段不动）。
+    """
+    for p in plugins:
+        file_path = p.get("_file")
+        if not file_path:
+            continue
+        try:
+            with open(file_path, "r", encoding="utf-8") as fh:
+                d = json.load(fh)
+        except Exception:
+            continue
+        for key in RUNTIME_PATTERN_KEYS:
+            if key in d:
+                p[key] = d[key]
 
 
 def load_settings() -> dict:

@@ -1,0 +1,163 @@
+# -*- coding: utf-8 -*-
+"""运行日志统计:从 logs/*.md 估算「正常完整运行」耗时(纯逻辑,与界面解耦)。
+
+用于「单轮运行总时长上限」的默认值与一键重置:
+- 只统计结果为「全部完成」的运行记录(队列自然跑完且没有任务未完成)。
+- 只统计游戏数等于日志中最大队列的记录,过滤掉只补跑一两个游戏的短记录。
+- 用户停止/启动失败/部分未完成的记录不代表正常耗时,不参与统计。
+
+设置键:settings.json 的 queue_timeout_min(整数分钟;0 = 不限制)。
+"""
+
+import os
+import re
+import datetime
+import statistics
+
+import log_saver
+
+# 设置键与取值范围
+QUEUE_TIMEOUT_KEY = "queue_timeout_min"
+MAX_TIMEOUT_MIN = 1440        # 上限 24 小时(手工改 settings.json 时兜底)
+OFF_VALUE = 0                 # 0 = 不限制
+# 无任何可统计日志时的兜底默认(与单任务 DEFAULT_MAX_RUN_MIN 同量级,宁大勿小:
+# 上限设低了会把跑得慢但正常的整轮误杀)
+FALLBACK_TIMEOUT_MIN = 120
+
+# 「## 运行记录 · 第 N 次 · HH:MM:SS → HH:MM:SS · 结果」(log_saver 生成)
+_TITLE_RE = re.compile(
+    r"^运行记录 · 第 \d+ 次 · (\d{2}:\d{2}:\d{2}) → (\d{2}:\d{2}:\d{2}) · (.+)$")
+# 摘要行「- 共 5 个游戏，完成 3 个，2 个未完成」
+_GAMES_RE = re.compile(r"- 共 (\d+) 个游戏，完成 (\d+) 个")
+_NORMAL_RESULT = "全部完成"
+
+
+def parse_record_title(title):
+    """解析运行记录标题 → (start_dt, end_dt, result)；格式不符返回 None。
+
+    title 为 split_run_records 返回的去掉「## 」前缀的标题行。
+    跨天运行（结束时刻小于开始时刻，如 23:59 → 00:25）按 +1 天计。
+    """
+    m = _TITLE_RE.match((title or "").strip())
+    if not m:
+        return None
+    try:
+        start = datetime.datetime.strptime(m.group(1), "%H:%M:%S")
+        end = datetime.datetime.strptime(m.group(2), "%H:%M:%S")
+    except ValueError:
+        return None
+    if end < start:
+        end += datetime.timedelta(days=1)
+    return start, end, m.group(3).strip()
+
+
+def collect_run_records(log_dir):
+    """读取 logs 目录全部日志，返回运行记录列表（按文件日期升序）。
+
+    每条：{"date", "minutes", "result", "games", "done"}。标题或摘要
+    解析失败的记录跳过（旧版本日志可能缺「共 N 个游戏」行）。
+    """
+    records = []
+    for name in reversed(log_saver.list_log_days(log_dir)):   # 倒序 → 升序
+        path = os.path.join(log_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for title, body in log_saver.split_run_records(text):
+            parsed = parse_record_title(title)
+            if parsed is None:
+                continue
+            start, end, result = parsed
+            g = _GAMES_RE.search(body)
+            records.append({
+                "date": name[:10],
+                "minutes": (end - start).total_seconds() / 60.0,
+                "result": result,
+                "games": int(g.group(1)) if g else 0,
+                "done": int(g.group(2)) if g else 0,
+            })
+    return records
+
+
+def normal_full_minutes(records):
+    """「正常完整运行」的耗时列表（分钟）。
+
+    口径：结果为「全部完成」且游戏数等于日志中出现的最大队列规模——
+    小队列的记录多半是补跑个别游戏的短运行，混进来会把平均耗时拉得
+    远低于一次完整挂机，导致上限误杀正常任务。
+    """
+    if not records:
+        return []
+    max_games = max(r["games"] for r in records)
+    if max_games <= 0:
+        return []
+    return [r["minutes"] for r in records
+            if r["result"] == _NORMAL_RESULT and r["games"] == max_games]
+
+
+def estimate_stats(log_dir):
+    """汇总统计：{n, avg, median, max, min}（分钟，一位小数）；无数据 n=0。"""
+    minutes = normal_full_minutes(collect_run_records(log_dir))
+    if not minutes:
+        return {"n": 0, "avg": None, "median": None, "max": None, "min": None}
+    return {"n": len(minutes),
+            "avg": round(statistics.mean(minutes), 1),
+            "median": round(statistics.median(minutes), 1),
+            "max": round(max(minutes), 1),
+            "min": round(min(minutes), 1)}
+
+
+def suggest_timeout_min(log_dir):
+    """建议的总时长上限（分钟）= 正常完整运行的平均耗时；无数据返回 None。"""
+    stats = estimate_stats(log_dir)
+    if not stats["n"]:
+        return None
+    return int(round(stats["avg"]))
+
+
+def normalize_timeout_min(value, default=None):
+    """settings 里的 queue_timeout_min → 合法分钟数（0 = 不限制）。
+
+    缺省/非法/负数回退 default（可为 None，由调用方再兜底）；超过
+    MAX_TIMEOUT_MIN 时夹回上限。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return default
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v < 0:
+        return default
+    return min(int(round(v)), MAX_TIMEOUT_MIN)
+
+
+def resolve_queue_timeout_min(settings, log_dir):
+    """最终生效的单轮时长上限：设置值优先，否则按日志估算，再否则兜底默认。"""
+    fallback = suggest_timeout_min(log_dir)
+    if fallback is None:
+        fallback = FALLBACK_TIMEOUT_MIN
+    return normalize_timeout_min(settings.get(QUEUE_TIMEOUT_KEY), default=fallback)
+
+
+def format_minutes(m):
+    """分钟数 → 展示文本（「75 分钟」/「1 小时 15 分钟」/「2 小时」）。"""
+    m = int(round(m))
+    if m >= 60 and m % 60:
+        return "%d 小时 %d 分钟" % (m // 60, m % 60)
+    if m >= 60:
+        return "%d 小时" % (m // 60)
+    return "%d 分钟" % m
+
+
+def describe_estimate(stats):
+    """统计结果 → 设置页提示文案。"""
+    if not stats or not stats.get("n"):
+        return ("暂无可统计的「全部完成」完整运行记录，默认上限 %s；"
+                "跑出完整记录后可点「重置为平均值」。"
+                % format_minutes(FALLBACK_TIMEOUT_MIN))
+    return ("按现有日志：正常完整运行 %d 次，平均 %s（最快 %s，最慢 %s）。"
+            % (stats["n"], format_minutes(stats["avg"]),
+               format_minutes(stats["min"]), format_minutes(stats["max"])))

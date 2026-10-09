@@ -28,6 +28,7 @@ _RESULT_LABELS = {
     "stopped": "用户停止",
     "failed": "启动失败",
     "skipped": "已跳过",
+    "timeout": "超时结束",
 }
 _TASK_MARKS = {"completed": "✅", "incomplete": "❌", "unknown": "⚠️",
                "skipped": "⏭", "failed": "❌", "stopped": "⏹"}
@@ -88,12 +89,18 @@ def build_run_markdown(record_no, start_dt, end_dt, result, tasks, lines):
     out.append("")
     total = len(tasks)
     if total:
-        done = sum(1 for _, r in tasks if r == "completed")
+        done = sum(1 for t in tasks if t[1] == "completed")
         out.append("- 共 %d 个游戏，完成 %d 个%s" % (
             total, done,
             "" if done == total else "，%d 个未完成" % (total - done)))
-        for name, r in tasks:
-            out.append("- %s %s" % (_TASK_MARKS.get(r, "·"), name))
+        for row in tasks:
+            name, r = row[0], row[1]
+            # 3 元组行带 📦 领取资源短文本（reward_patterns 提取），2 元组兼容旧调用
+            reward = row[2] if len(row) > 2 else None
+            line = "- %s %s" % (_TASK_MARKS.get(r, "·"), name)
+            if reward:
+                line += "　📦 %s" % reward
+            out.append(line)
     else:
         out.append("- 未启动任何游戏")
     out.append("")

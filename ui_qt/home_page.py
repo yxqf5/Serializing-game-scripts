@@ -202,7 +202,8 @@ class HeroCard(CornerCard):
         elif state == "finished":
             result = snapshot.get("result")
             headline = {"failed": "本轮结束 · 有任务未成功",
-                        "stopped": "已停止本轮运行"}.get(result, "本轮全部完成")
+                        "stopped": "已停止本轮运行",
+                        "timeout": "已达时长上限 · 本轮强制结束"}.get(result, "本轮全部完成")
             detail = message
         else:
             headline, detail = self._idle_headline, self._idle_detail

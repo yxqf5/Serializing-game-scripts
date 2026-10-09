@@ -1,3 +1,70 @@
+## 2026-10-04 · 修复:重新打包发布 + 完成结论行带 📦
+
+背景:用户指出终末地仍未正常判定——根因是实际运行的是 09-29 22:14 打包的 exe,09-30 之后的代码(完成判定辅助/📦/finish_on_done/免重启同步)都没进包;且旧实例以管理员权限常驻,非提权进程无法结束它(此前的"进程不在"判断也因 GBK 输出配 UTF-8 grep 而误判)。
+
+### 实现
+
+- **完成结论行带 📦**(runner_core.py):_log_task_final 在「[任务完成] 名字 · 已完成」后追加「　📦 xxx」(任务简短信息与汇总行/md/邮件统一)。
+- **重新打包并重启**:PyInstaller 重构建(uac_admin onedir,01:13);旧实例管理员权限 taskkill 被拒(拒绝访问),改由一次 UAC 提权脚本完成 结束旧实例 → robocopy /MIR 换装 → 拉起新实例,重启成功。提取锁定文件时的 robocopy 错误行需按中文 locale(「正在复制文件」)解析。
+- **抽卡资源核对结论**:五个脚本日志均不记录抽卡货币数量(合成玉/星琼/菲林/原石/星票,含 GBK 编码排查),现有 📦 内容为各日志实际所有的数量(MAA 战斗掉落累计、崩铁开拓力剩余、绝区零剩余电量);脚本侧不改则抽卡数无从提取,机制已就绪可随时加一条 reward_patterns。
+- 测试:306 项通过;新 exe(01:13)已安装并运行。
+
+---
+
+## 2026-10-02 · 修正:10-02 日志误判更正 + 插件关键词免重启生效
+
+背景:核对 10-02 运行——五个游戏每日实际全部领取成功(终末地 MaaEnd 05:44:52 提交 → 06:00:54/06:12:22 两号 DailyRewards → 06:17:30 tasks-completed 完整跑完),但助手仍判终末地「未完成」。根因:助手实例是 09-30 晚改配置前启动且常驻,内存里的完成关键词/数量关键词还是旧值(佐证:MAA 当日 asst.log 有 93 条 StageDrops 数量行,汇总行却无 📦)。运行中的旧实例已于当日关闭。
+
+### 实现
+
+- **日志更正**(logs/2026-10-02.md):摘要与汇总块中终末地 ❌→✅、结论改为「完成 5 个」,并附更正说明(依据 MaaEnd 自身日志时间线;运行日志正文保持原样不篡改)。
+- **插件关键词免重启生效**(ui_qt/core_glue.py):新增 refresh_pattern_fields()——开跑前从磁盘重读插件的日志关键词/兜底字段(daily_done_patterns/daily_pending_patterns/stamina_patterns/reward_patterns/abort_on_pending/finish_on_done/max_run_min)覆盖内存值;文件缺失/损坏保留内存值,显示类字段不覆盖。Qt(run_controller)与旧版 .pyw 开跑 worker 均已接入,外部或手动修改插件 json 后无需重启助手。
+- 测试:+3 项(磁盘覆盖内存/缺失损坏保留/显示字段不动),全量 **306 项**通过。
+
+---
+
+## 2026-10-01 · 功能:finish_on_done(完成即收尾) + 10-01 运行核对结论
+
+背景:核对 10-01 运行发现——终末地任务组 08:03:35 已完整跑完(两号 DailyRewards 07:55/08:02 均执行、tasks-completed 出现),但 MaaEnd 跑完不自动退出,助手空等 53 分钟到 120 分钟上限才强杀并判「未完成」(漏判根因:助手实例是 09-30 晚改配置之前启动的,内存里还是旧关键词;重启助手即生效)。另外新增:日志出现完成证据时提前收尾,不再空等常驻脚本退出。
+
+### 实现
+
+- **finish_on_done 插件选项**(runner_core.py + log_watcher.py):log_watcher 新增 has_done_evidence();_wait_until_all_gone 新增结局 "done"(finish_on_done 开启且 watcher 已提取到完成行,优先级在 queue_timeout 之前);helper/game 两种等待模式到 "done" 都输出「脚本日志已报告任务完成，结束等待并清理常驻进程/关闭游戏」并杀残留进程,任务按日志判定(通常已完成)。未开启时行为与旧版完全一致(等退出/等超时)。终末地插件与预设已启用(实测 v2.30.1 跑完不退出);其它脚本默认关闭——部分脚本的完成关键词出现在任务中段,提前收尾会误杀后续工作。
+- preset_catalog.build_plugin 复制键列表加入 finish_on_done;插件 5 notes 补充实测依据。
+- 测试:+3 项(done 证据提取/开启时提前收尾杀进程/未开启保持旧行为),全量 **303 项**通过。
+
+---
+
+## 2026-09-30 · 功能:领取资源上汇总行 + 终末地(MaaEnd)完成判定修正
+
+背景:①MaaEnd v2.30.1 的日志不再输出「收尾任务已提交」(旧完成标志),2026-09-30 实测任务组完整跑完却被判「未完成」;用户配置双账号(同一实例内 AccountSwitch 切号跑两轮日常,各带一个 DailyRewards)。②要求汇总行带上各脚本当日领取到的资源数量(日志里有数量就加,没有不加)。
+
+### 实现
+
+- **完成判定修正**:插件 5 与预设 catalog.json 的 daily_done_patterns 增加 `kind: tasks-completed`(MaaEnd App 日志中任务组结束的标志行;双账号在同一任务组内顺序执行,该行出现即整组含两轮 DailyRewards 全部跑完;中途死掉则无此行照常报未完成,失败关键词 abort_on_pending 保留)。
+- **数量提取**(log_watcher.py):ScriptLogWatcher 新增第 4 类 reward_patterns/reward 分类,与体力类可同一行命中互不抢占;finish() 返回 reward 原始行 + reward_compact 压缩短文本。压缩规则 compact_reward_lines():MAA StageDropsTask JSON 行提取 itemName/quantity 并跨行累计同名物品(「龙门币×60000 声望×1728」);普通行去时间戳前缀(三种形态:[]包裹/ISO 日期/HH:MM[:SS],含逗号毫秒)、去日志级别词,OneDragon 指令行只留「返回状态」之后的结果;最多 4 条。
+- **汇总行展示**(runner_core.py):任务结果经 out/reward_text 与 task_finished 事件 rewards 字段流转,「每日奖励完成情况汇总」每行在游戏名后追加「　📦 xxx」;未配置或未命中不追加。_log_daily_summary 兼容旧 2 元组行。
+- **md 摘要/邮件**:log_saver.build_run_markdown 3 元组任务行渲染「- ✅ 名字　📦 xxx」(2 元组兼容);notify_core.build_summary_mail 同步携带(「已完成 · 名字（📦 xxx）」);run_controller 与旧版 .pyw 的 task_finished 处理均改存 3 元组。
+- **插件配置**:MAA reward_patterns=["StageDropsTask"](战斗掉落累计);崩铁=["开拓力剩余\d+/\d+"];绝区零=["剩余电量 \d+"];原神 BetterGI 与终末地日志无数量,按约定不配。preset_catalog.build_plugin 复制键列表加入 reward_patterns。
+- 测试:+9 项(奖励提取/压缩聚合/同行双分类/汇总行渲染/2 元组兼容/端到端流转/md 摘要),全量 **300 项**通过;实测今日 5 脚本真实日志行,汇总行输出符合预期。
+
+---
+
+## 2026-09-29 · 功能:单轮运行总时长上限(卡死自动收尾) + 日志耗时统计
+
+背景:整轮串行任务偶尔卡死在某个游戏/脚本里(实测单轮被拖到 2-5 小时)。要求:给整轮运行加一个可在设置中调整的最长时长,到点自动结束本轮、关闭仍在运行的脚本和游戏;默认/重置值按日志里正常完成记录的平均耗时估算。
+
+### 实现
+
+- **耗时统计模块**(run_stats.py 新文件):解析 logs/*.md 的「## 运行记录」标题与摘要,返回每次运行耗时;估算口径 = 结果「全部完成」且游戏数等于日志中最大队列的记录(排除用户停止/失败/部分未完成,以及只补跑一两个游戏的短记录),给出次数/平均/中位/最快/最慢。suggest_timeout_min() = 平均耗时,resolve_queue_timeout_min() 按设置值 → 日志估算 → 兜底默认(120 分钟)三级解析;normalize_timeout_min() 夹取 0-1440(0 = 不限制)。实测当前日志:11 次正常完整运行,平均 75.3 分钟(最快 54.1,最慢 128.5)。
+- **运行引擎**(runner_core.py):Runner 新增 queue_timeout_min 参数(0 = 不限制),run_all 开始时计算死线;_wait_until_all_gone 新增 "queue_timeout" 结局、_wait_until_any_appear/_sleep_interruptible 到点提前退出。到点行为:当前任务按既有超时路径强制收尾(杀助手+游戏进程、标记未完成),串行队列不再启动剩余任务,错峰等待中的并行任务不再拉起,queue_finished 事件带 result="timeout"。
+- **结果文案**:log_saver 结果标签 +「超时结束」;notify_core 汇总邮件主题加「（超时强制结束）」、状态行「总时长超限，强制结束」;ui_qt 运行栏 finished 超时显示红色、主页标题「已达时长上限 · 本轮强制结束」;旧版 .pyw 同步接线(同一 settings.json,运行行为与提示一致,设置界面改动仍在 Qt 版)。
+- **设置页**(ui_qt/settings_page.py):定时任务与邮件通知之间新增「07 单轮运行时长上限」分区:QSpinBox(0-1440 分钟,0 显示「不限制」)+「重置为平均值」按钮 + 统计提示行(正常完整运行次数/平均/最快/最慢)。改动即写 settings["queue_timeout_min"] 并即时生效(下一次运行读取)。锚点导航同步新增,邮件通知/通用顺延为 08/09。
+- **运行链路**(ui_qt/run_controller.py):begin_run 工作线程按 resolve_queue_timeout_min 取生效上限传入 Runner,定时任务与手动运行同享。
+- 测试:+9 项(标题解析/跨天/过滤口径/归一化/三级解析/等待结局/整轮超时收尾不再启动/并行不拉起/设置页分区冒烟),全量 **291 项**通过。
+
+---
+
 ## 2026-09-19 · 功能:液态玻璃调参面板 + 壁纸预设/自定义持久化
 
 背景:用户要求在窗口右下角加一个动态调整液态玻璃参数的入口,并可持续配置背景壁纸。

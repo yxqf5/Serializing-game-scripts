@@ -1,15 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 规格:生成 一键长草助手Qt.exe(PySide6 版界面)"""
+"""PyInstaller 规格:生成 一键长草助手Qt.exe(onedir 文件夹模式,PySide6 版界面)
+
+不用 onefile:onefile 每次启动都要把整个包解压到 %TEMP%,245MB 的包启动要半
+分钟;onedir 免去解压,双击几秒内出窗口。分发时把整个「一键长草助手Qt」文件夹
+压缩成 zip 即可。
+"""
 
 import glob
 import os
 import sys
-from PyInstaller.utils.hooks import collect_all
 
 ROOT = os.path.dirname(os.path.abspath(SPEC))
 
-# PyInstaller 6 自带 PySide6 hook,collect_all 兜底确保 Qt 插件/翻译/样式齐全
-pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all("PySide6")
+# 全项目只用 QtCore/QtGui/QtWidgets(见 ui_qt 与逻辑层 import);PyInstaller 6
+# 自带 PySide6 hook,会按需收集对应 DLL 与 platforms/imageformats/styles 插件。
+# 此前的 collect_all("PySide6") 会把 Quick/3D/Charts 等全家桶全打进去,
+# 是体积膨胀到 245MB 的主因。
+pyside_hiddenimports = [
+    "PySide6.QtCore",
+    "PySide6.QtGui",
+    "PySide6.QtWidgets",
+]
 
 # conda 版 Python 的 _ctypes.pyd 依赖 Library\bin 下的 ffi DLL,PyInstaller 分析
 # 不到这层依赖;缺了运行时直接「ImportError: DLL load failed while importing _ctypes」
@@ -22,13 +33,14 @@ ffi_binaries = [
 a = Analysis(
     [os.path.join(ROOT, "游戏助手Qt.pyw")],
     pathex=[ROOT, os.path.join(ROOT, "ui_qt")],
-    binaries=pyside_binaries + ffi_binaries,
+    binaries=ffi_binaries,
     datas=[
         (os.path.join(ROOT, "presets", "catalog.json"), "presets"),
         (os.path.join(ROOT, "assets", "icons", "app.ico"), "assets/icons"),
         (os.path.join(ROOT, "assets", "icons", "app.png"), "assets/icons"),
+        (os.path.join(ROOT, "assets", "fonts"), "assets/fonts"),
         (os.path.join(ROOT, "DISCLAIMER.md"), "."),
-    ] + pyside_datas,
+    ],
     hiddenimports=pyside_hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -43,16 +55,13 @@ pyz = PYZ(a.pure)
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="一键长草助手Qt",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -61,4 +70,14 @@ exe = EXE(
     entitlements_file=None,
     icon=os.path.join(ROOT, "assets", "icons", "app.ico"),
     uac_admin=True,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="一键长草助手Qt",
 )

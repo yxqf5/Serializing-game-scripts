@@ -10,6 +10,7 @@ import datetime
 # 设置项默认值(与 settings.json 键名 schedule_* 对应)
 DEFAULT_TIME = "04:00"      # 默认每天 04:00 触发(游戏每日重置后正好挂机)
 DEFAULT_COUNTDOWN_SEC = 60  # 确认框默认倒计时秒数
+DEFAULT_KEEP_AWAKE = True   # 默认等待定时期间阻止电脑自动睡眠
 COUNTDOWN_MIN, COUNTDOWN_MAX = 10, 600
 
 
@@ -57,12 +58,14 @@ def schedule_config(settings):
       time            触发时刻(datetime.time)或 None
       time_text       "HH:MM" 展示文本(未启用时为 "")
       countdown_sec   确认框倒计时秒数(已夹取区间)
+      keep_awake      等待期间是否阻止电脑自动睡眠(power_ctrl 兜底睡眠问题)
     """
     countdown = countdown_bounds(settings.get(
         "schedule_countdown_sec", DEFAULT_COUNTDOWN_SEC))
+    keep_awake = bool(settings.get("schedule_keep_awake", DEFAULT_KEEP_AWAKE))
     t = parse_hhmm(settings.get("schedule_time") or DEFAULT_TIME)
     if not settings.get("schedule_enabled") or t is None:
         return {"enabled": False, "time": None, "time_text": "",
-                "countdown_sec": countdown}
+                "countdown_sec": countdown, "keep_awake": keep_awake}
     return {"enabled": True, "time": t, "time_text": t.strftime("%H:%M"),
-            "countdown_sec": countdown}
+            "countdown_sec": countdown, "keep_awake": keep_awake}

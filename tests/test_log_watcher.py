@@ -372,5 +372,81 @@ class TestFollowGuardAndReadCap(unittest.TestCase):
         self.assertEqual(lw._decode_lossy(utf8_bytes, ["utf-8", "gbk"]), "完成")
 
 
+class TestRewardPatterns(unittest.TestCase):
+    """reward_patterns：数量行提取 + 汇总行压缩聚合。"""
+
+    def test_maa_stage_drops_aggregated(self):
+        """MAA StageDrops JSON 行提取 itemName/quantity 并跨行累计。"""
+        drops1 = ('[2026-09-30 05:42:23.660][INF] StageDropsTask {"drops":['
+                  '{"itemName":"龙门币","quantity":40000},'
+                  '{"itemName":"声望","quantity":1728}],"stage":{"stageCode":"CE-6"}}')
+        drops2 = ('[2026-09-30 05:43:00.000][INF] StageDropsTask {"drops":['
+                  '{"itemName":"龙门币","quantity":20000}],"stage":{"stageCode":"CE-6"}}')
+        compact = lw.compact_reward_lines([drops1, drops2])
+        self.assertEqual(compact, ["龙门币×60000", "声望×1728"])
+
+    def test_plain_line_stripped_and_deduped(self):
+        """普通数量行去时间戳/级别前缀、指令行只留结果、去重后保留。"""
+        lines = ["[05:29:57,424] 开拓力剩余26/300",
+                 "2026-09-30 05:38:06 | INFO | 指令[体力刷本] 执行成功 返回状态 剩余电量 48",
+                 "05:38:06 | 剩余电量 48"]
+        self.assertEqual(lw.compact_reward_lines(lines),
+                         ["开拓力剩余26/300", "剩余电量 48"])
+
+    def test_max_items_cap(self):
+        out = lw.compact_reward_lines(
+            ['{"itemName":"甲","quantity":1}', '{"itemName":"乙","quantity":2}',
+             '{"itemName":"丙","quantity":3}', '{"itemName":"丁","quantity":4}',
+             '{"itemName":"戊","quantity":5}'], max_items=4)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out[0], "甲×1")
+
+    def test_watcher_collects_reward_and_keeps_stamina(self):
+        """同一行可同时命中 reward 与 stamina（互不抢占）；task_status 不受影响。"""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run.log")
+            _write_gbk(p, "start\n")
+            w = lw.ScriptLogWatcher(
+                log_file=p, encoding="gbk",
+                stamina_patterns=["开拓力剩余"],
+                reward_patterns=[r"开拓力剩余\d+/\d+", "StageDropsTask"])
+            self.assertTrue(w.start())
+            w.poll()
+            _append_gbk(p, "05:29 | 开拓力剩余26/300\n"
+                            "05:42 | StageDropsTask {\"itemName\":\"龙门币\",\"quantity\":40000}\n")
+            w.poll()
+            result = w.finish()
+            self.assertEqual(len(result["stamina"]), 1)
+            self.assertIn("26/300", result["stamina"][0])
+            self.assertEqual(result["reward_compact"],
+                             ["龙门币×40000", "开拓力剩余26/300"])
+            self.assertEqual(result["task_status"], lw.TASK_UNKNOWN)
+
+    def test_no_reward_patterns_nothing_collected(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run.log")
+            _write_gbk(p, "start\n")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="utf-8",
+                                    daily_done_patterns=["完成"])
+            self.assertTrue(w.start())
+            w.poll()
+            _append_gbk(p, "StageDropsTask {\"itemName\":\"龙门币\",\"quantity\":1}\n")
+            w.poll()
+            result = w.finish()
+            self.assertEqual(result["reward"], [])
+            self.assertEqual(result["reward_compact"], [])
+
+
+
+class TestDoneEvidence(unittest.TestCase):
+    def test_has_done_evidence(self):
+        from log_watcher import ScriptLogWatcher
+        w = ScriptLogWatcher(daily_done_patterns=["tasks-completed"])
+        self.assertFalse(w.has_done_evidence())
+        w._classify_line("2026-10-01 08:03:35 DEBUG [App] kind: tasks-completed")
+        self.assertTrue(w.has_done_evidence())
+        self.assertFalse(w.has_pending_evidence())
+
+
 if __name__ == "__main__":
     unittest.main()

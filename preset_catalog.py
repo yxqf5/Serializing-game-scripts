@@ -106,6 +106,12 @@ def build_plugin(game, script, launcher_path, order=None, checklist_done=None):
         plugin["pre_launcher"] = script.get("pre_launcher", "")
         plugin["pre_args"] = list(script.get("pre_args", []))
         plugin["pre_delay_sec"] = int(script.get("pre_delay_sec", 0))
+    # 日志关键词与等待兜底策略:预设里有才覆盖(部分脚本有实测约定的关键词)
+    for key in ("daily_done_patterns", "daily_pending_patterns",
+                "stamina_patterns", "reward_patterns", "abort_on_pending",
+                "finish_on_done"):
+        if key in script:
+            plugin[key] = script[key]
     return plugin
 
 

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 
 
 def _theme_of(settings):
-    return theme.THEMES.get(settings.get("theme")) or theme.THEMES[theme.DEFAULT_THEME]
+    return theme.current(settings)
 
 
 class EditPage(QWidget):

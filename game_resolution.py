@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+"""原神游戏内分辨率同步(注册表):防止游戏全屏启动时把桌面顶回非 16:9。
+
+原神是 Unity 游戏,窗口分辨率存在注册表 HKCU 的 Screenmanager 键里
+(CN 客户端 Software\\miHoYo\\原神,国际服 COGNOSPHERE\\GenshinImpact),
+游戏每次启动按它设置显示模式,退出时把实际分辨率写回。
+
+若里面存的是原生 2560x1600(16:10),即使助手开跑前已把桌面切到 16:9 的
+2560x1440,游戏一启动也会把桌面顶回 1600,BetterGI 这类只支持 16:9 的
+脚本会立即报「游戏窗口分辨率不是 16:9」拒跑(2026-09-14 实测)。
+
+用法(模式同 display_ctrl 的"切换-还原"):
+    changed, original, msg = game_resolution.sync(2560, 1440, game_running=False)
+    ... 任务运行 ...
+    game_resolution.restore_original(original, synced_wh=(2560, 1440))
+
+- sync:把注册表宽高暂改为运行分辨率,原值记入状态文件;
+- restore_original:结束后还原原值(手动玩仍可用原生分辨率);
+  若游戏退出时已自行写入别的值,则尊重游戏、不再还原。
+- 只读写宽高两个值,全屏/窗口偏好(Fullscreen mode)不动;
+  游戏正在运行时不写(避免被游戏退出时覆盖)。非 Windows 全部降级为空操作。
+"""
+import json
+import os
+
+try:
+    import winreg
+except ImportError:   # 非 Windows:降级为不可用
+    winreg = None
+
+from app_paths import data_dir
+
+# CN 客户端在前,国际服兜底
+GAME_KEYS = ("Software\\miHoYo\\原神",
+             "Software\\COGNOSPHERE\\GenshinImpact")
+W_NAME = "Screenmanager Resolution Width_h182942802"
+H_NAME = "Screenmanager Resolution Height_h2627697771"
+
+STATE_FILE = os.path.join(data_dir(), "game_resolution_state.json")
+
+
+def _read_wh():
+    """遍历候选键,返回 (key_path, w, h);都不存在或不可用返回 None。"""
+    if winreg is None or os.name != "nt":
+        return None
+    for path in GAME_KEYS:
+        try:
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path)
+        except OSError:
+            continue
+        try:
+            w = int(winreg.QueryValueEx(k, W_NAME)[0])
+            h = int(winreg.QueryValueEx(k, H_NAME)[0])
+            return (path, w, h)
+        except OSError:
+            continue
+        finally:
+            k.Close()
+    return None
+
+
+def _write_wh(path, w, h):
+    try:
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0,
+                           winreg.KEY_SET_VALUE)
+    except OSError:
+        return False
+    try:
+        winreg.SetValueEx(k, W_NAME, 0, winreg.REG_DWORD, int(w))
+        winreg.SetValueEx(k, H_NAME, 0, winreg.REG_DWORD, int(h))
+        return True
+    except OSError:
+        return False
+    finally:
+        k.Close()
+
+
+def _read_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return (int(d["w"]), int(d["h"]))
+    except Exception:
+        return None
+
+
+def _write_state(w, h):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"w": int(w), "h": int(h)}, f)
+    except Exception:
+        pass
+
+
+def _clear_state():
+    try:
+        if os.path.isfile(STATE_FILE):
+            os.remove(STATE_FILE)
+    except Exception:
+        pass
+
+
+def sync(w, h, game_running=False):
+    """开跑前把原神注册表分辨率暂改为 (w, h)。
+
+    返回 (是否改动, 原始(w,h)或None, 说明文本)。
+    游戏正在运行 / 找不到配置 / 已是目标值 时不动(已一致时顺带清掉
+    上次可能残留的还原记录)。
+    """
+    if winreg is None or os.name != "nt":
+        return (False, None, "")
+    if game_running:
+        return (False, None, "原神正在运行，跳过游戏分辨率同步")
+    found = _read_wh()
+    if not found:
+        return (False, None, "")
+    path, cw, ch = found
+    if (cw, ch) == (int(w), int(h)):
+        _clear_state()
+        return (False, None, "")
+    if not _write_wh(path, w, h):
+        return (False, None, "")
+    _write_state(cw, ch)
+    return (True, (cw, ch),
+            "已把原神分辨率从 %dx%d 暂改为 %dx%d（结束后自动还原），"
+            "避免游戏启动时把桌面顶回非 16:9" % (cw, ch, w, h))
+
+
+def restore_original(original, synced_wh=None):
+    """任务结束后还原 sync 记录的原值。
+
+    若注册表已不等于我们写入的值(游戏退出时自行写了别的分辨率),
+    尊重游戏不再还原。返回 (是否还原, 说明)。
+    """
+    found = _read_wh()
+    if not found:
+        _clear_state()
+        return (False, "")
+    path, cw, ch = found
+    if synced_wh and (cw, ch) != (int(synced_wh[0]), int(synced_wh[1])):
+        _clear_state()
+        return (False, "原神分辨率已是 %dx%d（游戏自行写入），不再还原"
+                % (cw, ch))
+    if _write_wh(path, original[0], original[1]):
+        _clear_state()
+        return (True, "已还原原神分辨率 %dx%d" % original)
+    return (False, "还原原神分辨率失败（下次开跑会重新同步）")

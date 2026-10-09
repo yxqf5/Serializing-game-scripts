@@ -14,6 +14,7 @@ import runner_core
 import ui_qt.core_glue as glue
 import ui_qt.dialogs as dlg
 from ui_qt import theme
+from ui_qt.widgets import exe_icon, game_tile_color, pill
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
@@ -24,7 +25,30 @@ from PySide6.QtWidgets import (
 
 
 def _theme_of(settings):
-    return theme.THEMES.get(settings.get("theme")) or theme.THEMES[theme.DEFAULT_THEME]
+    return theme.current(settings)
+
+
+class _ClickWidget(QWidget):
+    """整块可点击的头部区域(部署向导卡片的收起/展开热区)。"""
+
+    clicked = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pressed = False
+
+    def mousePressEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+        super().mousePressEvent(ev)
+
+    def mouseReleaseEvent(self, ev):
+        if self._pressed and ev.button() == Qt.MouseButton.LeftButton:
+            self._pressed = False
+            if self.rect().contains(ev.position().toPoint()):
+                self.clicked.emit()
+        super().mouseReleaseEvent(ev)
 
 
 class WizardPage(QWidget):
@@ -47,6 +71,7 @@ class WizardPage(QWidget):
         self._importing = False
         self._setting_up = False
         self._restoring = False
+        self._expanded = set()       # 已展开的部署卡(game id);refresh 后保持
 
         self._build_shell()
 
@@ -122,15 +147,16 @@ class WizardPage(QWidget):
         """向导卡片:标题 + 右侧状态徽标,返回内容容器。"""
         t = _theme_of(self.main.settings)
         box = QFrame()
-        box.setStyleSheet("QFrame { background: %s; border: 1px solid %s; }"
-                          % (t["panel"], t["line"]))
+        box.setObjectName("wizPanel")
+        box.setStyleSheet("QFrame#wizPanel { background: %s; border: 1px solid %s; }"
+                          % (t["card"], t["line"]))
         v = QVBoxLayout(box)
-        v.setContentsMargins(20, 8, 20, 10)
-        v.setSpacing(4)
+        v.setContentsMargins(16, 14, 16, 14)
+        v.setSpacing(8)
         if title:
             top = QHBoxLayout()
             title_lbl = QLabel(title)
-            title_lbl.setFont(theme.font(self.main.settings, 13, True))
+            title_lbl.setFont(theme.font_display(self.main.settings, 13, True))
             title_lbl.setStyleSheet("border: none;")
             top.addWidget(title_lbl)
             top.addStretch(1)
@@ -254,50 +280,158 @@ class WizardPage(QWidget):
         if url:
             QDesktopServices.openUrl(QUrl(url))
 
+    def _expand_plugin(self, plugin):
+        """动作完成后自动展开对应卡片,让用户看到检查项/回显。"""
+        if plugin and plugin.get("preset_game_id"):
+            self._expanded.add(plugin["preset_game_id"])
+
     def _log_line(self, text, level="info"):
         try:
             self.main.append_log(text, level)
         except Exception:
             print(text)
 
-    # ---------------- 每游戏卡片(照 _wizard_game_card:2441) ----------------
+    # ---------------- 每游戏卡片:收起头部 + 可展开详情 ----------------
+    def _wizard_icon(self, game, p):
+        """卡片图标:已导入取助手 exe 内嵌图标,未导入回退首字色块。"""
+        s = self.main.settings
+        launcher = (p or {}).get("launcher", "")
+        ic = exe_icon(launcher)
+        if ic is not None:
+            lab = QLabel()
+            lab.setPixmap(ic.pixmap(34, 34))
+            lab.setFixedSize(38, 38)
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            t = _theme_of(s)
+            lab.setStyleSheet("background:%s; border:1px solid %s; border-radius:2px;"
+                              % (t["card"], t["line"]))
+            return lab
+        tile = QFrame()
+        tile.setFixedSize(38, 38)
+        tile.setObjectName("gameTile")
+        tile.setStyleSheet("QFrame#gameTile { background:%s; border-radius:2px; }"
+                           % game_tile_color(game.get("name", "")))
+        tv = QVBoxLayout(tile)
+        tv.setContentsMargins(0, 0, 0, 0)
+        tl = QLabel((game.get("name", "") or "?")[:1])
+        tl.setFont(theme.font(s, 15, True))
+        tl.setStyleSheet("color:#FFFFFF;background:transparent;")
+        tl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tv.addWidget(tl)
+        return tile
+
+    def _toggle_card(self, gid, detail, chev):
+        if gid in self._expanded:
+            self._expanded.discard(gid)
+        else:
+            self._expanded.add(gid)
+        open_ = gid in self._expanded
+        detail.setVisible(open_)
+        chev.setText("▾" if open_ else "▸")
+
     def _game_card(self, game, plugins=None):
+        """单款游戏一张收起式卡:头部 = 图标+名称+状态徽标+展开箭头;
+        详情 = 检查项/结果回显/操作按钮,点击头部展开收起。"""
         s = self.main.settings
         t = _theme_of(s)
         gname = game.get("name", "")
+        gid = game.get("id", "")
         scripts = game.get("scripts", [])
         sname = scripts[0].get("name", "") if scripts else ""
         p = self._plugin_for_game(game, plugins)
+
+        card = QFrame()
+        card.setObjectName("wizCard")
+        card.setStyleSheet("QFrame#wizCard { background:%s; border:1px solid %s; }"
+                           % (t["card"], t["line"]))
+        v = QVBoxLayout(card)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        # ---- 头部(整行可点) ----
+        head = _ClickWidget()
+        head.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        head.setStyleSheet("QWidget { background: transparent; }")
+        hh = QHBoxLayout(head)
+        hh.setContentsMargins(14, 12, 14, 12)
+        hh.setSpacing(12)
+        hh.addWidget(self._wizard_icon(game, p))
         title = ("%s · %s" % (gname, sname)) if sname else gname
+        title_lbl = QLabel(title)
+        title_lbl.setFont(theme.font_display(s, 13, True))
+        title_lbl.setStyleSheet("border: none; background: transparent;")
+        hh.addWidget(title_lbl, 1)
+        if p is None:
+            hh.addWidget(pill("未导入", s, "info", "info_soft"))
+        else:
+            launcher_ok = bool(p.get("launcher")) and os.path.isfile(p.get("launcher", ""))
+            if not launcher_ok:
+                hh.addWidget(pill("待设置路径", s, "err", "err_soft", dot_key="err"))
+            elif self._plugin_ready(p):
+                hh.addWidget(pill("就绪", s, "ok", "ok_soft", dot_key="ok"))
+            else:
+                hh.addWidget(pill("待配置", s, "warn", "warn_soft", dot_key="warn"))
+        expanded = gid in self._expanded
+        chev = QLabel("▾" if expanded else "▸")
+        chev.setFont(theme.font_display(s, 11))
+        chev.setStyleSheet("color:%s; background: transparent;" % t["sub"])
+        chev.setFixedWidth(18)
+        chev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hh.addWidget(chev)
+        v.addWidget(head)
+
+        # ---- 详情(可展开) ----
+        detail = QWidget()
+        dv = QVBoxLayout(detail)
+        dv.setContentsMargins(16, 0, 16, 14)
+        dv.setSpacing(6)
+        dv.addWidget(self._hline())
+        dv.addSpacing(4)
+        self._fill_game_detail(dv, game, p)
+        detail.setVisible(expanded)
+        v.addWidget(detail)
+
+        head.clicked.connect(lambda: self._toggle_card(gid, detail, chev))
+        return card
+
+    def _hline(self):
+        line = QFrame()
+        line.setFixedHeight(1)
+        t = _theme_of(self.main.settings)
+        line.setStyleSheet("background:%s; border:none;" % t["line"])
+        return line
+
+    def _fill_game_detail(self, dv, game, p):
+        """往详情区填:检查项 / 结果回显 / 操作按钮(旧卡片内容,间距放开)。"""
+        s = self.main.settings
+        t = _theme_of(s)
 
         if p is None:
-            card, v = self._panel_card(title, "未导入", t["sub"])
             tip = QLabel("还没使用这款脚本？点「官方下载」安装好后再点「导入此游戏」。")
             tip.setFont(theme.font(s, 10))
             tip.setStyleSheet("border: none; color: %s;" % t["sub"])
             tip.setWordWrap(True)
-            v.addWidget(tip)
+            dv.addWidget(tip)
             btns = QHBoxLayout()
-            v.addLayout(btns)
+            btns.setSpacing(8)
+            btns.addSpacing(2)
+            dv.addLayout(btns)
             import_btn = QPushButton("导入此游戏并检测路径")
             import_btn.setProperty("class", "accent")
+            import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             import_btn.clicked.connect(lambda _=False, g=game: self._import_game(g))
             btns.addWidget(import_btn)
-            self._dl_buttons(btns, game, first_padx=10)
-            return card
+            self._dl_buttons(btns, game, first_padx=4)
+            return
 
         launcher_ok = bool(p.get("launcher")) and os.path.isfile(p.get("launcher", ""))
         supported = p.get("preset_id", "") in assistant_setup.SUPPORTED_PRESET_IDS
         checks = assistant_setup.verify_for_plugin(p) if launcher_ok else []
-        ready = self._plugin_ready(p, checks)
-        status = "✓ 就绪" if ready else ("待设置路径" if not launcher_ok else "待配置")
-        color = t["ok"] if ready else (t["warn"] if launcher_ok else t["err"])
-        card, v = self._panel_card(title, status, color)
 
         if launcher_ok and checks:
             for c in checks:
                 row = QHBoxLayout()
-                row.setSpacing(6)
+                row.setSpacing(8)
                 mark = QLabel("✓" if c.get("ok") else "△")
                 mark.setFont(theme.font(s, 10, True))
                 mark.setStyleSheet("border: none; color: %s;"
@@ -307,21 +441,24 @@ class WizardPage(QWidget):
                 name_lbl.setFont(theme.font(s, 10))
                 name_lbl.setStyleSheet("border: none;")
                 row.addWidget(name_lbl)
+                row.addStretch(1)
+                dv.addLayout(row)
                 if c.get("hint"):
-                    hint = QLabel("（%s）" % c["hint"])
+                    hint_row = QHBoxLayout()
+                    hint_row.setContentsMargins(22, 0, 0, 0)
+                    hint = QLabel(c["hint"])
                     hint.setFont(theme.font(s, 9))
                     hint.setStyleSheet("border: none; color: %s;" % t["sub"])
                     hint.setWordWrap(True)
-                    row.addWidget(hint)
-                row.addStretch(1)
-                v.addLayout(row)
+                    hint_row.addWidget(hint)
+                    dv.addLayout(hint_row)
         elif not launcher_ok:
             tip = QLabel("还没找到启动器程序 —— 先安装助手，再点「重新检测」；"
                          "装在冷门位置就点「浏览…」手动指定。")
             tip.setFont(theme.font(s, 10))
             tip.setStyleSheet("border: none; color: %s;" % t["sub"])
             tip.setWordWrap(True)
-            v.addWidget(tip)
+            dv.addWidget(tip)
 
         # 一键配置后的结果回显
         res = self._wizard_result.get(p.get("preset_id", ""))
@@ -331,38 +468,37 @@ class WizardPage(QWidget):
                 lab.setFont(theme.font(s, 10))
                 lab.setStyleSheet("border: none; color: %s;" % t["ok"])
                 lab.setWordWrap(True)
-                v.addWidget(lab)
+                dv.addWidget(lab)
             if res.get("error"):
                 lab = QLabel(res["error"])
                 lab.setFont(theme.font(s, 10))
                 lab.setStyleSheet("border: none; color: %s;" % t["err"])
                 lab.setWordWrap(True)
-                v.addWidget(lab)
+                dv.addWidget(lab)
             for m in res.get("manual") or []:
                 lab = QLabel("△ 还需人工：%s" % m)
                 lab.setFont(theme.font(s, 10))
                 lab.setStyleSheet("border: none; color: %s;" % t["warn"])
                 lab.setWordWrap(True)
-                v.addWidget(lab)
+                dv.addWidget(lab)
 
         btns = QHBoxLayout()
-        v.addLayout(btns)
+        btns.setSpacing(8)
+        btns.addSpacing(2)
+        dv.addLayout(btns)
         if launcher_ok and supported:
             setup_btn = QPushButton("一键配置")
             setup_btn.setProperty("class", "accent")
+            setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             setup_btn.clicked.connect(lambda _=False, pl=p: self._apply_setup(pl))
             btns.addWidget(setup_btn)
         if launcher_ok:
             btns.addWidget(self._chip("重新检测", lambda _=False, pl=p: self._rescan(pl)))
-            btns.addSpacing(8)
             btns.addWidget(self._chip("浏览…", lambda _=False, pl=p: self._browse(pl)))
-            btns.addSpacing(6)
             btns.addWidget(self._chip("编辑", lambda _=False, pl=p: self.main.open_edit(pl)))
-            btns.addSpacing(6)
             if assistant_setup.list_backups(p.get("preset_id", "")):
                 btns.addWidget(self._chip("还原备份", lambda _=False, pl=p: self._restore(pl)))
-        self._dl_buttons(btns, game, first_padx=8)
-        return card
+        self._dl_buttons(btns, game, first_padx=0)
 
     def _dl_buttons(self, layout, game, first_padx=8):
         """「↗ 官方下载」「使用文档」按钮组(照 _wizard_dl_buttons:2515)。"""
@@ -427,6 +563,7 @@ class WizardPage(QWidget):
             pr.update_path_cache(self.main.settings, sid, plugin.get("launcher"))
             glue.save_settings(self.main.settings)
         self.main.reload_and_render()
+        self._expand_plugin(plugin)
         self.refresh()
 
     # ---------------- 一键配置(线程,照 _wizard_apply_setup:2558) ----------------
@@ -451,8 +588,15 @@ class WizardPage(QWidget):
             for p in getattr(self.main, "plugins", []) or []:
                 if p.get("preset_id", "") == pid:
                     name = p.get("name", pid)
+                    self._expand_plugin(p)
                     break
             self._log_line("「%s」已写入推荐配置：%s" % (name, "、".join(r["applied"])), level="info")
+        else:
+            # 写入失败/需人工的也要展开看回显
+            for p in getattr(self.main, "plugins", []) or []:
+                if p.get("preset_id", "") == pid:
+                    self._expand_plugin(p)
+                    break
         # 重建卡片 → verify_for_plugin 重新显示检查结果
         self.refresh()
 
@@ -498,6 +642,7 @@ class WizardPage(QWidget):
             glue.save_settings(self.main.settings)
             self.main.reload_and_render()
             self._log_line("「%s」已自动定位启动器：%s" % (p.get("name", ""), path), level="info")
+            self._expand_plugin(p)
         else:
             dlg.showinfo(
                 self, "未找到启动器",
@@ -522,6 +667,7 @@ class WizardPage(QWidget):
         pr.update_path_cache(self.main.settings, plugin.get("preset_id", ""), plugin["launcher"])
         glue.save_settings(self.main.settings)
         self.main.reload_and_render()
+        self._expand_plugin(plugin)
         self.refresh()
 
     # ---------------- 还原备份(线程,照 _wizard_restore:2632) ----------------

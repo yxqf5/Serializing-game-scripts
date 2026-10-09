@@ -177,8 +177,24 @@ UI 层新版(2026-07):**添加页深度探测调用 `resolve_all_candidates`**,�
 自检项:是否有勾选、是否管理员、路径是否存在、进程是否已在运行。
 
 ### schedule_core.py(定时任务,2026-09-12 新增,Qt 版专用)
-纯逻辑:`schedule_config(settings)` 读归一化配置(设置键 `schedule_enabled` / `schedule_time` "HH:MM" 默认 04:00 / `schedule_countdown_sec` 默认 60,夹取 10~600);`next_daily_occurrence(t, now)` 算下次触发——今天的时刻已过→明天,**恰好等于 now 也视为已过**(避免保存设置的瞬间秒级重合立刻弹窗)。
-主窗口(`ui_qt/app.py`)起 1s QTimer 轮询 `_sched_tick`:到点先把 `_sched_next` 推进到明天(确认框打开期间不重复触发)再 `_fire_scheduled` → 弹 `ScheduleCountdownDialog`(倒计时归零或点「立即运行」→ `start_run(scheduled=True)`;点「跳过本次」/Esc → 本次放弃,明天再问);任务运行中/无勾选任务/弹框异常 → 自动跳过并写日志。**定时触发的 preflight warn 不弹窗、写日志自动通过**(挂机人不在,否则会被 QMessageBox 卡死),error 仍阻断。设置页「定时任务」区任一控件变化 → 写 settings + `main.schedule_resync()` 重算。需要助手保持开启(可最小化),关掉就不定时。
+纯逻辑:`schedule_config(settings)` 读归一化配置(设置键 `schedule_enabled` / `schedule_time` "HH:MM" 默认 04:00 / `schedule_countdown_sec` 默认 60,夹取 10~600 / `schedule_keep_awake` 默认 True);`next_daily_occurrence(t, now)` 算下次触发——今天的时刻已过→明天,**恰好等于 now 也视为已过**(避免保存设置的瞬间秒级重合立刻弹窗)。
+主窗口(`ui_qt/app.py`)起 1s QTimer 轮询 `_sched_tick`:到点先把 `_sched_next` 推进到明天(确认框打开期间不重复触发)再 `_fire_scheduled` → **锁屏检测**(`power_ctrl.is_session_locked()`,锁屏→跳过并写日志)→ 弹 `ScheduleCountdownDialog`(倒计时归零或点「立即运行」→ `start_run(scheduled=True)`;点「跳过本次」/Esc → 本次放弃,明天再问);任务运行中/无勾选任务/弹框异常 → 自动跳过并写日志。**定时触发的 preflight warn 不弹窗、写日志自动通过**(挂机人不在,否则会被 QMessageBox 卡死),error 仍阻断。设置页「定时任务」区任一控件变化 → 写 settings + `main.schedule_resync()` 重算。需要助手保持开启(可最小化),关掉就不定时。
+**托盘与防误关(2026-09-13)**:主窗口有 `QSystemTrayIcon`(菜单:显示/开始/停止/下次定时/退出),双击唤出;`close_to_tray` 设置(默认 True)让点 X = 隐藏到托盘(`closeEvent` ignore+hide),真正退出走托盘「退出」置 `_force_quit=True` 再 close 走完整清理;`_fire_scheduled` 对隐藏/最小化窗口先 showNormal 带回前台。托盘状态同步在 `_update_tray()`(refresh_run_buttons/schedule_resync 调用)。
+
+### power_ctrl.py(电源与锁屏辅助,2026-09-13 新增,定时任务配套)
+模式同 display_ctrl:ctypes 不可用全降级,不拖垮启动。三件事:
+- **唤醒计时器** `arm_wake_timer(when)`/`cancel_wake_timer()`:SetWaitableTimer(fResume=TRUE,先启用 SeShutdownPrivilege)把系统唤醒指到下次定时时刻,睡眠/休眠到点自动唤醒。**前提**:电源计划「允许使用唤醒计时器」(台式机插电默认允许,笔记本电池常禁用;设置失败时主窗口写日志提示改用防睡眠)。
+- **防自动睡眠** `hold_awake()`/`release_awake()`(计数器可叠加):SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED),显示器不受影响。持有方两处:定时等待(`schedule_keep_awake` 开关,主窗口 `_apply_schedule_power`)与**任务运行期间**(RunController begin_run 持有 / _finish_run 归还)。**线程相关,必须主线程调用**。
+- **锁屏检测** `is_session_locked()`:OpenInputDesktop 打不开输入桌面=锁屏。锁屏下脚本截不到屏、模拟不了键鼠,Windows 无正规接口自动解锁——到点只能跳过并指引「保持不锁屏(显示器可以关)」。
+
+### notify_core.py(邮件通知,2026-09-15 新增,Qt 版专用)
+任务队列跑完后把每日完成情况汇总发到用户邮箱。**免费原理**:QQ/163 邮箱官方 SMTP 发信服务+「授权码」登录,标准库 `smtplib` 直发,零新依赖零费用;手机端装QQ邮箱APP或微信开「QQ邮箱提醒」公众号即收实时推送。
+- `notify_config(settings)`:归一化 `notify_*` 设置键(provider qq/163/custom;465=SSL,587=STARTTLS;收件留空=发给自己)
+- `build_summary_mail()`:纯函数,主题+正文;文案复用 runner_core `_log_daily_summary` 的 ✅/❌/⚠ 风格
+- `send_email(cfg, subject, body, smtp_factory=None)`:`smtp_factory` 仅供测试注入假 SMTP;**SMTPException 是 OSError 子类,except 必须先于 OSError**,否则错误文案归错分支
+- `notify_run_finished(..., log=None)`:daemon 线程异步发送,失败只写日志;由 **`RunController._finish_run` 在 `save_run_log()` 之前**调用(之后 `_run_started_at` 被置空);开关关闭/无任务直接跳过
+- `send_test_email(cfg, log)`:设置页「发送测试邮件」用;设置页经 `notify_logged` Signal(Queued)把发送线程的日志桥回主线程(`append_log` 直接碰控件,不能跨线程直调)
+- 设置页「07 邮件通知」分区写 `notify_*` 键;授权码明文存本机 settings.json(已在 .gitignore),不外传
 
 ### quick_fill.py
 新手用不上,但对熟练用户是快速填写捷径。解析"键:值"文本,识别中英文别名(比如"启动器"、"launcher"、"路径"都映射到 `launcher` 字段)。
@@ -200,7 +216,7 @@ UI 层新版(2026-07):**添加页深度探测调用 `resolve_all_candidates`**,�
 
 **导航:** `self.go(name)` 切换页面,name ∈ {home, edit, add, first_run, settings, help}。
 
-**主题:** THEMES 字典,`self.t` 是当前主题色。四款:橙黑/绝区零/英伦/极简。
+**主题(2026-09 重设计):** `ui_qt/theme.py` THEMES 字典只有两款——「纸上工作台」(浅色,默认)与「夜间游戏台」(深色);旧四款(橙黑/绝区零/英伦/极简)由 `LEGACY_THEME_MAP` 在 `theme.resolve/current()` 读取时自动迁移,settings.json 无需改写。取主题一律用 `theme.current(settings)`,不要再直查 THEMES。公共新控件(拨动开关/角标卡/分段进度/分段选择/徽标)在 `ui_qt/widgets.py`。**字体:** 内置 Space Grotesk(OFL,assets/fonts,Qt spec 已打包),启动时 `theme.load_bundled_fonts()` 加载;标题/序号/游戏名等用 `theme.font_display()`(拉丁走 Space Grotesk,中文回退用户字体)。**切主题残留防线:** 分区卡/帮助页等带内联配色的控件必须在各自 `refresh()` 里重刷(go() 已对 first_run/settings/help 调 refresh),新增页面照此办理。
 
 **风格约定:**
 - 中文标点全用**全角**(`,` `:` `;` `(` `)` `「」`)—— 匹配 old_string 时特别注意

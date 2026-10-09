@@ -190,9 +190,7 @@ class ScheduleCountdownDialog(QDialog):
         """取当前主题的次要文字色(取不到就回退灰色)。"""
         try:
             from ui_qt import theme
-            name = getattr(self.parent(), "settings", {}).get(
-                "theme", theme.DEFAULT_THEME)
-            return theme.THEMES.get(name, theme.THEMES[theme.DEFAULT_THEME])["sub"]
+            return theme.current(getattr(self.parent(), "settings", {}))["sub"]
         except Exception:
             return "#8b8b93"
 

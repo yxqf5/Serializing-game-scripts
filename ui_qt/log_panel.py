@@ -76,20 +76,29 @@ class LogPanel(QWidget):
         hl.setContentsMargins(14, 7, 10, 7)
         hl.setSpacing(8)
         self.log_tag_lbl = QLabel("RUN LOG")
-        self.log_tag_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_tag_lbl.setFont(theme.font_display(settings, 9, tracking=1.5))
         self.log_tag_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_accent"])
         hl.addWidget(self.log_tag_lbl)
         self.log_title_lbl = QLabel("运行日志")
         self.log_title_lbl.setFont(theme.font(settings, 12, True))
         self.log_title_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_fg"])
         hl.addWidget(self.log_title_lbl)
-        self.log_save_lbl = QLabel("自动保存到 logs\\YYYY-MM-DD.md")
+        self.log_save_lbl = QLabel("自动保存 logs\\YYYY-MM-DD.md")
         self.log_save_lbl.setFont(theme.mono_font(settings, 9))
         self.log_save_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
+        # 窗口变窄时优先收缩/裁剪标签,而不是把右侧按钮挤出可视区
+        self.log_save_lbl.setMinimumWidth(0)
+        self.log_save_lbl.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                        QSizePolicy.Policy.Preferred)
         hl.addWidget(self.log_save_lbl)
         self.log_count_lbl = QLabel("")
         self.log_count_lbl.setFont(theme.mono_font(settings, 9))
         self.log_count_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])
+        self.log_count_lbl.setMinimumWidth(0)
+        self.log_count_lbl.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                         QSizePolicy.Policy.Preferred)
+        self.log_count_lbl.setToolTip(
+            "界面最多保留最近 %d 行；复制/导出的是全量日志。" % glue.LOG_VIEW_LINES)
         hl.addWidget(self.log_count_lbl)
         hl.addStretch(1)
 
@@ -108,11 +117,11 @@ class LogPanel(QWidget):
         self._history_btn = self._tool_button("历史", self._open_log_history)
         hl.addWidget(self._history_btn)
 
-        self.log_focus_btn = QPushButton("□ 专注")
-        self.log_focus_btn.setFont(theme.font(settings, 9))
+        # 与其他工具按钮一致走幽灵样式(此前是裸 QPushButton,在深色终端头上
+        # 显示为突兀的系统浅色样式)
+        self.log_focus_btn = self._tool_button(
+            "□ 专注", lambda: self.focus_requested.emit(not self._focus_mode))
         self.log_focus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.log_focus_btn.clicked.connect(
-            lambda: self.focus_requested.emit(not self._focus_mode))
         hl.addWidget(self.log_focus_btn)
         self._toolbar_btns = [
             self.log_follow_btn, self._copy_btn, self._clear_btn,
@@ -149,8 +158,8 @@ class LogPanel(QWidget):
         return getattr(self.main, "settings", None) or {}
 
     def _theme(self) -> dict:
-        name = self._settings().get("theme", theme.DEFAULT_THEME)
-        return theme.THEMES.get(name, theme.THEMES[theme.DEFAULT_THEME])
+        # 走 theme.current:旧主题名(橙黑等)经 LEGACY_THEME_MAP 迁移,与全局一致
+        return theme.current(self._settings())
 
     def _dark_ghost_qss(self):
         """工具栏按钮:深色终端头上的幽灵按钮(不随明暗主题反转)。"""
@@ -257,7 +266,7 @@ class LogPanel(QWidget):
                 btn.setStyleSheet(self._dark_ghost_qss())
         self.log_title_lbl.setFont(theme.font(settings, 12, True))
         self.log_title_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_fg"])
-        self.log_tag_lbl.setFont(theme.mono_font(settings, 9))
+        self.log_tag_lbl.setFont(theme.font_display(settings, 9, tracking=1.5))
         self.log_tag_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_accent"])
         self.log_save_lbl.setFont(theme.mono_font(settings, 9))
         self.log_save_lbl.setStyleSheet("color:%s;background:transparent;" % t["log_sub"])

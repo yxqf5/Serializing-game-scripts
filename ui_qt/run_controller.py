@@ -14,13 +14,43 @@ import time
 from PySide6.QtCore import QObject, QTimer, Signal
 
 import log_saver
+import notify_core
+import power_ctrl
 import preflight
 import runner_core
+import run_stats
 import display_ctrl
-from ui_qt.core_glue import DAILY_STATE_FILE, LOG_DIR
+import game_resolution
+from ui_qt.core_glue import DAILY_STATE_FILE, LOG_DIR, refresh_pattern_fields
 
 # 自动保存/导出用的完整日志缓冲上限(界面显示另受 LogStore 1 万行限制)
 RUN_LOG_BUFFER_MAX = 50000
+
+# 任务结束后多久无键鼠输入就主动关闭显示器(挂机过夜场景防屏幕整夜常亮)
+POST_RUN_BLANK_IDLE_SEC = 300
+
+
+def build_display_release_message(idle, blanked, timeout=None,
+                                  blank_after_sec=POST_RUN_BLANK_IDLE_SEC):
+    """任务结束时的屏幕电源日志文案(纯函数,便于测试)。
+
+    idle:距上次键鼠输入的秒数(None=未知);blanked:是否已主动熄屏;
+    timeout:电源计划熄屏超时秒数(0=从不,None=未知)。
+    返回 (日志行, 级别或None)。
+    """
+    if blanked:
+        return ("任务结束：屏幕常亮已解除；已无操作 %d 分钟，已主动熄屏（动鼠标即亮）"
+                % (blank_after_sec // 60)), None
+    if timeout == 0:
+        return ("任务结束：屏幕常亮已解除；熄屏条件未满足：电源计划设为"
+                "「从不关闭显示器」，屏幕不会自动熄灭"), "warn"
+    if timeout:
+        extra = "系统将在无操作约 %d 分钟后自动熄屏" % max(1, round(timeout / 60))
+    else:
+        extra = "系统将按电源计划自动熄屏"
+    idle_txt = ("刚检测到操作（闲置 %d 秒）" % int(idle)
+                if isinstance(idle, (int, float)) else "熄屏条件未满足")
+    return ("任务结束：屏幕常亮已解除；%s，未主动熄屏；%s" % (idle_txt, extra)), None
 
 
 class RunController(QObject):
@@ -125,24 +155,62 @@ class RunController(QObject):
             "parallel_names": [],
         }
         self.state_changed.emit(self._snapshot())
+        # 运行期间阻止系统空闲睡眠(脚本跑一半被睡眠打断基本等于报废);
+        # 与定时等待的防睡眠共用 power_ctrl 计数器,可安全叠加。
+        # 注意须在主线程调用(SetThreadExecutionState 线程相关)。
+        power_ctrl.hold_awake()
+        # 运行期间保持显示器常亮(脚本要截屏;MAA/MuMu 这类 ADB 任务长时间
+        # 无键鼠输入,电源计划可能按空闲超时把屏幕关掉,统一由这里兜住)。
+        power_ctrl.hold_display()
+        self._enqueue_log("运行期间保持屏幕常亮（脚本需要截屏）；任务结束后若无人操作，"
+                          "约 %d 分钟内会自动熄屏" % (POST_RUN_BLANK_IDLE_SEC // 60))
 
         def worker():
             # 运行时分辨率(适配只支持 16:9 的开源脚本):开跑前切换,
-            # 结束/停止/异常都经 finally 恢复;崩溃兜底由状态文件+下次启动恢复
+            # 结束/停止/异常都经 finally 恢复;崩溃兜底由状态文件+下次启动恢复。
+            # 整个函数体纳入 try/finally:任何异常都保证入队 __DONE__,
+            # 否则主窗口会永久停在「运行中」且防睡眠不归还。
             self._display_switched = False
-            target = display_ctrl.parse_target(self.settings.get("run_resolution", "off"))
-            if target:
-                ok, msg = display_ctrl.apply_for_run(*target)
-                if ok:
-                    self._display_switched = True
-                    self._enqueue_log(msg)
-                else:
-                    self._enqueue_log("[警告] %s(脚本可能无法运行)" % msg, level="warn")
-            runner = runner_core.Runner(self._enqueue_log, self.stop_event,
-                                        self._enqueue_run_event,
-                                        daily_state_file=DAILY_STATE_FILE)
+            self._game_res_original = None
+            self._game_res_synced = None
             try:
-                runner.run_all(active)
+                target = display_ctrl.parse_target(self.settings.get("run_resolution", "off"))
+                if target:
+                    ok, msg = display_ctrl.apply_for_run(*target)
+                    if ok:
+                        self._display_switched = True
+                        self._enqueue_log(msg)
+                    elif msg.startswith("当前已是"):
+                        self._enqueue_log(msg)   # 已在目标分辨率:正常情形,不算警告
+                    else:
+                        self._enqueue_log("[警告] %s(脚本可能无法运行)" % msg, level="warn")
+                    # 原神自己的全屏分辨率存在注册表里,若存的是非 16:9(如原生
+                    # 2560x1600),游戏启动时会把桌面顶回去导致 BetterGI 拒跑;
+                    # 开跑前暂改为运行分辨率,结束后还原原值(手动玩不受影响)。
+                    running = runner_core.snapshot_running_processes()
+                    changed, original, gmsg = game_resolution.sync(
+                        target[0], target[1],
+                        game_running=bool({"yuanshen.exe", "genshinimpact.exe"} & running))
+                    if gmsg:
+                        self._enqueue_log(gmsg)
+                    if changed:
+                        self._game_res_original = original
+                        self._game_res_synced = tuple(target)
+                # 开跑前从磁盘同步插件的日志关键词/兜底字段:外部或手动
+                # 修改插件 json 后无需重启助手即可生效
+                refresh_pattern_fields(active)
+                # 单轮总时长上限：设置值优先，否则按日志统计的正常完整运行
+                # 平均耗时给出（run_stats），0 = 不限制
+                queue_cap = run_stats.resolve_queue_timeout_min(
+                    self.settings, LOG_DIR)
+                runner = runner_core.Runner(self._enqueue_log, self.stop_event,
+                                            self._enqueue_run_event,
+                                            daily_state_file=DAILY_STATE_FILE,
+                                            queue_timeout_min=queue_cap)
+                try:
+                    runner.run_all(active)
+                except Exception as e:
+                    self._enqueue_log("发生错误：%s" % e, level="error")
             except Exception as e:
                 self._enqueue_log("发生错误：%s" % e, level="error")
             finally:
@@ -151,7 +219,16 @@ class RunController(QObject):
                     done, msg = display_ctrl.restore_if_needed()
                     self._enqueue_log(msg if done else "[警告] %s" % msg,
                                       level=None if done else "warn")
-            self.log_queue.put(("__DONE__", None, None))
+                orig = getattr(self, "_game_res_original", None)
+                if orig:
+                    self._game_res_original = None
+                    done, rmsg = game_resolution.restore_original(
+                        orig, synced_wh=getattr(self, "_game_res_synced", None))
+                    self._game_res_synced = None
+                    if rmsg:
+                        self._enqueue_log(rmsg if done else "[警告] %s" % rmsg,
+                                          level=None if done else "warn")
+                self.log_queue.put(("__DONE__", None, None))
 
         self._run_thread = threading.Thread(target=worker, daemon=True)
         self._run_thread.start()
@@ -198,7 +275,7 @@ class RunController(QObject):
             stored = result
             if stored == "completed":
                 stored = event.get("task_status") or stored
-            self._run_tasks.append((name, stored))
+            self._run_tasks.append((name, stored, event.get("rewards")))
             labels = {"completed": "已完成", "skipped": "已跳过",
                       "failed": "启动失败", "stopped": "已停止"}
             self.run_state.update(state=active_state,
@@ -221,7 +298,7 @@ class RunController(QObject):
             stored = event.get("result", "")
             if stored == "completed":
                 stored = event.get("task_status") or stored
-            self._run_tasks.append((event.get("name", ""), stored))
+            self._run_tasks.append((event.get("name", ""), stored, event.get("rewards")))
             self.run_state.update(index=event.get("index", 0), total=event.get("total", 0),
                                   name=event.get("name", ""),
                                   message=labels.get(event.get("result"), "已结束"))
@@ -230,8 +307,10 @@ class RunController(QObject):
             self.run_state.update(state="finished", result=result,
                                   index=int(self.run_state.get("total", 0) or 0),
                                   parallel_names=[],
-                                  message=("用户已停止本轮任务" if result == "stopped"
-                                           else "全部任务执行完成"))
+                                  message={
+                                      "stopped": "用户已停止本轮任务",
+                                      "timeout": "已达总时长上限，本轮任务被强制结束",
+                                  }.get(result, "全部任务执行完成"))
         else:
             return
         self.run_event.emit(event)
@@ -294,7 +373,29 @@ class RunController(QObject):
         """__DONE__ 到达:结束运行、自动保存 md、发 finished。"""
         if self.run_state.get("state") not in ("finished",):
             self.run_state.update(state="finished", message="本轮任务已结束")
+        power_ctrl.release_awake()    # 归还 begin_run 的防睡眠(计数器可叠加,安全)
+        power_ctrl.release_display()  # 归还显示器常亮
+        # 挂机过夜场景:任务结束后长时间无人操作 → 主动关屏。电源计划的空闲
+        # 关屏可能被模拟器等残留进程顶住(实测 MuMu 残留会让屏幕整夜常亮),
+        # 这里广播 SC_MONITORPOWER 不依赖空闲超时;人在电脑前(idle 小)不关。
+        idle = power_ctrl.input_idle_seconds()
+        blanked = False
+        if isinstance(idle, (int, float)) and idle >= POST_RUN_BLANK_IDLE_SEC:
+            blanked = bool(power_ctrl.turn_display_off())
+        timeout = power_ctrl.video_idle_timeout_sec()
+        line, level = build_display_release_message(idle, blanked, timeout)
+        # 先写入保存专用缓冲(save_run_log 从这里取 md 内容),再入界面队列——
+        # 直接 _enqueue_log 要等下个排水周期才进缓冲,会漏出 md(09-15 实测)
+        self._run_log_buffer.append((line, level))
+        self._enqueue_log(line, level)
+        # 邮件通知须在 save_run_log 之前：那之后 _run_started_at 被置空；
+        # 异步发送，失败只写日志，不影响收尾流程
+        notify_core.notify_run_finished(
+            self.settings, self._run_tasks, self.run_state.get("result"),
+            self._run_started_at, log=self._enqueue_log)
         self.save_run_log()
+        self.state_changed.emit(self._snapshot())
+        self.finished.emit()
         self.state_changed.emit(self._snapshot())
         self.finished.emit()
 
@@ -310,7 +411,7 @@ class RunController(QObject):
                              % (self._run_log_dropped + len(lines), self._run_log_dropped))
             result = self.run_state.get("result") or "completed"
             if result == "completed" and self._run_tasks and any(
-                    r != "completed" for _, r in self._run_tasks):
+                    r != "completed" for _, r, *_ in self._run_tasks):
                 result = "partial"   # md 标题不再把有未完成的一轮标成「全部完成」
             end_dt = datetime.datetime.now()
             record_no = log_saver.today_record_count(LOG_DIR, now=end_dt) + 1

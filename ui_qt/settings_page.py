@@ -11,6 +11,7 @@ import os
 import log_saver
 import notify_core
 import preset_resolver
+import run_stats
 import schedule_core
 
 import ui_qt.core_glue as glue
@@ -155,7 +156,8 @@ class SettingsPage(QWidget):
         for key, label in (("appearance", "外观"), ("font", "字体"),
                            ("path", "助手路径"), ("log", "日志"),
                            ("display", "运行时分辨率"),
-                           ("schedule", "定时任务"), ("notify", "邮件通知"),
+                           ("schedule", "定时任务"), ("runtime", "运行时长"),
+                           ("notify", "邮件通知"),
                            ("general", "通用")):
             btn = QPushButton(label)   # 文本在 _section() 里补 mono 序号
             btn.setProperty("class", "anchor")
@@ -327,8 +329,40 @@ class SettingsPage(QWidget):
         prow.addStretch(1)
         sec.layout().addLayout(prow)
 
-        # ---- 07 邮件通知 ----
-        sec = self._section(root, "notify", "07", "邮件通知",
+        # ---- 07 运行时长 ----
+        sec = self._section(root, "runtime", "07", "单轮运行时长上限",
+                            "整轮任务（含并行）从开始到结束超过该时长仍未跑完，多半是"
+                            "卡在了某个游戏/脚本里：自动结束本轮，关闭仍在运行的脚本和"
+                            "游戏，剩余任务不再启动；日志照常保存、邮件照常发送。"
+                            "「重置为平均值」按日志里正常完整运行（全部完成）的平均"
+                            "耗时自动填入。设为 0 表示不限制。")
+        cap_row = QHBoxLayout()
+        cap_row.setSpacing(8)
+        cap_row.addWidget(QLabel("单轮最长运行"))
+        self._cap_spin = QSpinBox()
+        self._cap_spin.setRange(run_stats.OFF_VALUE, run_stats.MAX_TIMEOUT_MIN)
+        self._cap_spin.setSuffix(" 分钟")
+        self._cap_spin.setSpecialValueText("不限制")
+        self._cap_spin.setToolTip("从本轮开始运行到全部任务结束的总时长，到点强制收尾。"
+                                  "0 = 不限制。")
+        self._cap_spin.valueChanged.connect(self._on_cap_changed)
+        cap_row.addWidget(self._cap_spin)
+        self._btn_cap_reset = QPushButton("重置为平均值")
+        self._btn_cap_reset.setProperty("class", "ghost")
+        self._btn_cap_reset.setToolTip("按日志统计的「正常完整运行平均耗时」填入；"
+                                       "无可用统计时回退默认 %d 分钟。"
+                                       % run_stats.FALLBACK_TIMEOUT_MIN)
+        self._btn_cap_reset.clicked.connect(self._on_cap_reset)
+        cap_row.addWidget(self._btn_cap_reset)
+        cap_row.addStretch(1)
+        sec.layout().addLayout(cap_row)
+        self._cap_hint = QLabel("")
+        self._cap_hint.setFont(theme.mono_font(main.settings, 9))
+        self._cap_hint.setWordWrap(True)
+        sec.layout().addWidget(self._cap_hint)
+
+        # ---- 08 邮件通知 ----
+        sec = self._section(root, "notify", "08", "邮件通知",
                             "任务队列跑完后，自动把「每日奖励完成情况汇总」发到你的"
                             "邮箱。手机上装QQ邮箱APP、或在微信开启「QQ邮箱提醒」"
                             "公众号，即可像消息一样收到推送。用的是邮箱官方免费的 "
@@ -402,8 +436,8 @@ class SettingsPage(QWidget):
         rrow2.addStretch(1)
         sec.layout().addLayout(rrow2)
 
-        # ---- 08 通用 ----
-        sec = self._section(root, "general", "08", "通用",
+        # ---- 09 通用 ----
+        sec = self._section(root, "general", "09", "通用",
                             "程序行为设置；涉及进程的更改在下次启动助手后生效。")
         grow = QHBoxLayout()
         grow.setSpacing(12)
@@ -568,6 +602,15 @@ class SettingsPage(QWidget):
         self._sched_keep_awake.blockSignals(False)
         self._sched_switch.blockSignals(False)
 
+        # 单轮运行时长上限(设置值优先,否则按日志统计;提示栏给出现有统计)
+        cap = run_stats.resolve_queue_timeout_min(s, glue.LOG_DIR)
+        self._cap_spin.blockSignals(True)
+        self._cap_spin.setValue(cap)
+        self._cap_spin.blockSignals(False)
+        self._cap_hint.setText(run_stats.describe_estimate(
+            run_stats.estimate_stats(glue.LOG_DIR)))
+        self._cap_hint.setStyleSheet("color:%s;" % t["sub"])
+
         # 通用:单实例
         self._single_instance_switch.blockSignals(True)
         self._single_instance_switch.setChecked(
@@ -705,6 +748,22 @@ class SettingsPage(QWidget):
             return
         self.main.settings["single_instance"] = bool(checked)
         self.main.save_settings_soon()
+
+    # ---- 单轮运行时长上限 ----
+    def _on_cap_changed(self, value):
+        """时长上限变化:写回设置(0 = 不限制)。"""
+        if self._loading:
+            return
+        self.main.settings[run_stats.QUEUE_TIMEOUT_KEY] = int(value)
+        self.main.save_settings_soon()
+
+    def _on_cap_reset(self):
+        """重置为日志统计的正常完整运行平均耗时(无数据回退默认)。"""
+        value = run_stats.suggest_timeout_min(glue.LOG_DIR)
+        if value is None:
+            value = run_stats.FALLBACK_TIMEOUT_MIN
+        # setValue 触发 valueChanged → _on_cap_changed 写回设置
+        self._cap_spin.setValue(run_stats.normalize_timeout_min(value))
 
     # ---- 邮件通知 ----
     def _notify_writeback(self):

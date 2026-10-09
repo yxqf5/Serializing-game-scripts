@@ -37,6 +37,18 @@ MAX_INCOMPLETE_TAIL = 3
 # 剩余增量由后续 poll 分批消化
 MAX_POLL_READ = 8 * 1024 * 1024
 
+# MAA 掉落行(StageDropsTask 的 JSON)里的 物品名+数量 对，用于压缩成
+# 「龙门币×40000」一类的短文本放进汇总行
+_ITEM_QTY_RE = re.compile(r'"itemName":"([^"]+)","quantity":(\d+)')
+# 汇总行展示用的纯文本行：去掉常见的时间戳前缀
+_TS_PREFIX_RES = (
+    re.compile(r"^\[[0-9:.\-/ ,]+\]\s*"),
+    re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s*\|?\s*"),
+    re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d+)?\s*\|?\s*"),
+)
+# 时间戳之后的日志级别词（INFO | 等）
+_LEVEL_RE = re.compile(r"^(?:DEBUG|TRACE|WARN(?:ING)?|ERROR|INFO|TRC|DBG|INF)\b\s*\|?\s*")
+
 # 预设任务完成状态（runner_core 据此输出「已完成 / 未完成」）
 TASK_COMPLETED = "completed"
 TASK_INCOMPLETE = "incomplete"
@@ -152,6 +164,49 @@ def resolve_log_file(pattern):
     return max(matches, key=lambda f: os.path.getmtime(f))
 
 
+def _trim_reward_text(line):
+    """数量行 → 汇总行展示文本：去时间戳/日志级别前缀。
+
+    OneDragon 式的指令行（「指令[体力刷本] 执行成功 返回状态 剩余电量 48」）
+    只保留最后一个「返回状态」之后的结果，避免整行指令链进汇总行。
+    """
+    line = line.strip()
+    for ts_re in _TS_PREFIX_RES:
+        line = ts_re.sub("", line)
+    line = _LEVEL_RE.sub("", line).strip()
+    if "返回状态" in line:
+        line = line.split("返回状态")[-1].strip()
+    return line
+
+
+def compact_reward_lines(lines, max_items=4):
+    """把匹配到的数量行压缩成适合放进汇总行的短文本列表。
+
+    MAA 掉落行（StageDropsTask 的 JSON）提取 itemName/quantity 并跨行
+    累计同名物品（一天多次剿灭的总量）；其它行去时间戳/级别前缀后保留
+    （如「开拓力剩余26/300」「剩余电量 48」）。
+    返回最多 max_items 条（如 ["龙门币×160000", "声望×6912"]）。
+    """
+    totals, order, others = {}, [], []
+    for raw in lines:
+        pairs = _ITEM_QTY_RE.findall(raw)
+        if pairs:
+            for name, qty in pairs:
+                if name not in totals:
+                    totals[name] = 0
+                    order.append(name)
+                try:
+                    totals[name] += int(qty)
+                except ValueError:
+                    continue
+        else:
+            text = _trim_reward_text(raw)
+            if text and text not in others:
+                others.append(text)
+    out = ["%s×%d" % (name, totals[name]) for name in order]
+    return (out + others)[:max_items]
+
+
 def _dedup_keep_order(lines):
     seen = set()
     out = []
@@ -192,12 +247,14 @@ class ScriptLogWatcher:
 
     def __init__(self, log_file="", encoding="auto",
                  daily_done_patterns=None, daily_pending_patterns=None,
-                 stamina_patterns=None, max_per_category=20):
+                 stamina_patterns=None, reward_patterns=None,
+                 max_per_category=20):
         self.pattern = (log_file or "").strip().strip('"')
         self.encoding = encoding or "auto"
         self.daily_done_re = self._compile(daily_done_patterns)
         self.daily_pending_re = self._compile(daily_pending_patterns)
         self.stamina_re = self._compile(stamina_patterns)
+        self.reward_re = self._compile(reward_patterns)
         self.max_per_category = max(1, int(max_per_category))
 
         self.path = None
@@ -208,6 +265,7 @@ class ScriptLogWatcher:
         self._daily_done = []
         self._daily_pending = []
         self._stamina = []
+        self._rewards = []
 
     @staticmethod
     def _compile(patterns):
@@ -313,6 +371,10 @@ class ScriptLogWatcher:
         line = line.strip()
         if not line:
             return
+        if self.reward_re and any(r.search(line) for r in self.reward_re):
+            # 数量行独立记录，不占用其它分类：同一行可同时是体力行
+            # （如崩铁「开拓力剩余26/300」既进 ⚡ 也进汇总行的 📦）
+            self._rewards.append(line)
         if self.stamina_re and any(r.search(line) for r in self.stamina_re):
             # 体力/理智：只保留最新一条
             self._stamina = [line]
@@ -333,22 +395,42 @@ class ScriptLogWatcher:
         if tail:
             self._classify_line(tail)
 
+    def has_pending_evidence(self):
+        """等待期间快速判定：是否已提取到「每日未完成/失败」证据行。
+
+        供执行引擎在等待循环里提前收尾（任务配置 abort_on_pending 时）：
+        脚本自己在日志里报了失败，就没必要再等它退出。
+        """
+        return bool(self._daily_pending)
+
+    def has_done_evidence(self):
+        """等待期间快速判定：是否已提取到「每日完成」证据行。
+
+        供执行引擎在等待循环里提前收尾（任务配置 finish_on_done 时）：
+        脚本日志已报告完成但进程常驻不退（如 MaaEnd 跑完不自动退出），
+        就没必要再空等它退出。
+        """
+        return bool(self._daily_done)
+
     def finish(self):
         """
-        返回本次运行提取的三类信息（每类去重后最多保留最新 max_per_category 条）。
+        返回本次运行提取的信息（每类去重后最多保留最新 max_per_category 条）。
 
-        返回 dict：daily_done / daily_pending / stamina 为行列表，
+        返回 dict：daily_done / daily_pending / stamina / reward 为行列表
+        （reward 另有 reward_compact：压缩聚合后的短文本，供汇总行展示），
         truncated 为 {分类: bool}，标记该分类是否因超出上限被截断；
         task_status 为 completed / incomplete / unknown，供运行器输出
         明确的「任务已完成 / 任务未完成」结论。
         """
         self._flush_tail()
         out = {}
-        truncated = {"daily_done": False, "daily_pending": False, "stamina": False}
+        truncated = {"daily_done": False, "daily_pending": False,
+                     "stamina": False, "reward": False}
         for key, collected in (
             ("daily_done", self._daily_done),
             ("daily_pending", self._daily_pending),
             ("stamina", self._stamina),
+            ("reward", self._rewards),
         ):
             uniq = _dedup_keep_order(collected)
             if len(uniq) > self.max_per_category:
@@ -356,6 +438,7 @@ class ScriptLogWatcher:
                 uniq = uniq[-self.max_per_category:]
             out[key] = uniq
         out["truncated"] = truncated
+        out["reward_compact"] = compact_reward_lines(out["reward"])
         out["task_status"] = resolve_task_status(
             out["daily_done"], out["daily_pending"],
             done_configured=bool(self.daily_done_re),

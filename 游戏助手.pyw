@@ -49,7 +49,9 @@ RUN_LOG_BUFFER_MAX = 50000
 APP_ICON_PNG = resource_path("assets", "icons", "app.png")
 APP_ICON_ICO = resource_path("assets", "icons", "app.ico")
 import runner_core
+import run_stats
 import display_ctrl
+from ui_qt.core_glue import refresh_pattern_fields
 import preset_catalog as pc
 from preset_resolver import (
     resolve_launcher, resolve_all_candidates,
@@ -2839,9 +2841,16 @@ class App(tk.Tk):
                     self._enqueue_log(msg)
                 else:
                     self._enqueue_log("[警告] %s(脚本可能无法运行)" % msg, level="warn")
+            # 开跑前从磁盘同步插件的日志关键词/兜底字段:外部或手动修改
+            # 插件 json 后无需重启助手即可生效
+            glue.refresh_pattern_fields(active)
+            # 单轮总时长上限:设置值优先,否则按日志统计的正常完整运行
+            # 平均耗时给出(run_stats),0 = 不限制
+            queue_cap = run_stats.resolve_queue_timeout_min(self.settings, LOG_DIR)
             runner = runner_core.Runner(self._enqueue_log, self.stop_event,
                                         self._enqueue_run_event,
-                                        daily_state_file=DAILY_STATE_FILE)
+                                        daily_state_file=DAILY_STATE_FILE,
+                                        queue_timeout_min=queue_cap)
             try:
                 runner.run_all(active)
             except Exception as e:
@@ -2895,7 +2904,7 @@ class App(tk.Tk):
             stored = result
             if stored == "completed":
                 stored = event.get("task_status") or stored
-            self._run_tasks.append((name, stored))
+            self._run_tasks.append((name, stored, event.get("rewards")))
             labels = {"completed": "已完成", "skipped": "已跳过",
                       "failed": "启动失败", "stopped": "已停止"}
             self.run_state.update(state=active_state,
@@ -2917,7 +2926,7 @@ class App(tk.Tk):
             stored = event.get("result", "")
             if stored == "completed":
                 stored = event.get("task_status") or stored
-            self._run_tasks.append((event.get("name", ""), stored))
+            self._run_tasks.append((event.get("name", ""), stored, event.get("rewards")))
             self.run_state.update(index=event.get("index", 0), total=event.get("total", 0),
                                   name=event.get("name", ""),
                                   message=labels.get(event.get("result"), "已结束"))
@@ -2926,8 +2935,9 @@ class App(tk.Tk):
             self.run_state.update(state="finished", result=result,
                                   index=int(self.run_state.get("total", 0) or 0),
                                   parallel_names=[],
-                                  message=("用户已停止本轮任务" if result == "stopped"
-                                           else "全部任务执行完成"))
+                                  message={"stopped": "用户已停止本轮任务",
+                                           "timeout": "已达总时长上限，本轮任务被强制结束",
+                                           }.get(result, "全部任务执行完成"))
         self._update_global_run_bar()
 
     def _log_tag_for(self, msg, level=None):
@@ -3155,7 +3165,7 @@ class App(tk.Tk):
                              % (self._run_log_dropped + len(lines), self._run_log_dropped))
             result = self.run_state.get("result") or "completed"
             if result == "completed" and self._run_tasks and any(
-                    r != "completed" for _, r in self._run_tasks):
+                    r != "completed" for _, r, *_ in self._run_tasks):
                 result = "partial"   # md 标题不再把有未完成的一轮标成「全部完成」
             end_dt = datetime.datetime.now()
             record_no = log_saver.today_record_count(LOG_DIR, now=end_dt) + 1

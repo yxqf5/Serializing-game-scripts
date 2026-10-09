@@ -88,6 +88,11 @@ class TestScheduleConfig(unittest.TestCase):
         self.assertEqual(cfg["time"], datetime.time(4, 0))
         self.assertEqual(cfg["countdown_sec"], sc.DEFAULT_COUNTDOWN_SEC)
 
+    def test_keep_awake_default_on_and_toggles(self):
+        self.assertTrue(sc.schedule_config({"schedule_enabled": True})["keep_awake"])
+        self.assertFalse(sc.schedule_config(
+            {"schedule_enabled": True, "schedule_keep_awake": False})["keep_awake"])
+
     def test_countdown_still_normalized_when_disabled(self):
         cfg = sc.schedule_config({"schedule_enabled": False,
                                   "schedule_countdown_sec": 0})

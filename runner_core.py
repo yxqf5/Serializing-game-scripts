@@ -51,6 +51,11 @@ TASK_COMPLETED = "completed"
 TASK_INCOMPLETE = "incomplete"
 TASK_UNKNOWN = "unknown"
 
+# 单个任务的等待上限（分钟）：脚本失败后常驻不退（如 MaaEnd 冷启动没找到
+# 游戏窗口，启动失败只报错不退出）时，没有上限整个串行队列会被无限拖住
+# （2026-09-16 实测挂了 3 小时）。按任务配置 max_run_min 覆盖。
+DEFAULT_MAX_RUN_MIN = 120
+
 # 游戏服务器每日重置时刻（凌晨 4 点）：4 点前属于上一个服务器日
 DAILY_RESET_HOUR = 4
 
@@ -245,8 +250,14 @@ def snapshot_running_processes():
 
 def _kill(image_name, log, label="助手", level=LEVEL_INFO):
     try:
-        subprocess.run(["taskkill", "/f", "/im", image_name], **_hidden_kwargs())
-        log("  已关闭%s进程：%s" % (label, image_name), level=level)
+        # /t 连进程树一起杀：游戏/助手常有子进程，只杀本体会留尾巴
+        proc = subprocess.run(["taskkill", "/f", "/t", "/im", image_name],
+                              **_hidden_kwargs())
+        if proc.returncode == 0:
+            log("  已关闭%s进程：%s" % (label, image_name), level=level)
+        else:
+            log("  %s进程未在运行（taskkill 返回 %d）：%s"
+                % (label, proc.returncode, image_name))
     except Exception as e:
         log("  关闭 %s 失败：%s" % (image_name, e), level=LEVEL_WARN)
 
@@ -278,12 +289,21 @@ def build_pre_cmd(pre, pre_args, method="explorer"):
 
 class Runner:
     def __init__(self, log_func, stop_event=None, event_func=None, settle_sec=1.0,
-                 daily_state_file=None):
+                 daily_state_file=None, queue_timeout_min=0):
         self.log = log_func
         self.stop_event = stop_event
         self.event_func = event_func
         # 任务结束后给脚本日志落盘留出的缓冲秒数（最终 poll 前等待）
         self.settle_sec = max(0.0, float(settle_sec))
+        # 整轮运行（串行+并行全部任务）总时长上限（分钟）：<=0 不限制。
+        # 单任务 max_run_min 只兜单个任务常驻不退，总上限兜「整轮被反复
+        # 卡顿拖得太长」。默认值由调用方按日志统计给出
+        # （run_stats.resolve_queue_timeout_min），0 时完全保持旧行为。
+        try:
+            self._queue_timeout_min = max(0.0, float(queue_timeout_min or 0))
+        except (TypeError, ValueError):
+            self._queue_timeout_min = 0.0
+        self._queue_deadline = None   # run_all 每次开始时重算
         self._log_accepts_level = _func_accepts_kwarg(log_func, "level")
         self._last_task_status = None
         # 并行任务线程各自的日志前缀与最终状态（线程本地，互不干扰）
@@ -308,6 +328,14 @@ class Runner:
 
     def _stopped(self):
         return self.stop_event is not None and self.stop_event.is_set()
+
+    def _queue_timeout_expired(self):
+        """整轮总时长是否已到上限（未启用上限时恒为 False）。"""
+        return (self._queue_deadline is not None
+                and time.time() >= self._queue_deadline)
+
+    def _queue_cap_text(self):
+        return "%d 分钟" % int(round(self._queue_timeout_min))
 
     def _log(self, msg, level=LEVEL_INFO):
         """输出日志；兼容只接受 msg 的旧回调。并行任务线程自动带名字前缀。"""
@@ -347,16 +375,24 @@ class Runner:
         带 parallel=True 的任务（模拟器/后台类脚本，不抢鼠标）在队列开始时
         同时启动，与串行任务并行执行；其余任务仍按顺序逐个运行。
         串行 + 并行全部结束后才输出汇总。
+        整轮总时长超过 queue_timeout_min（构造参数，0=不限制）时：
+        当前任务强制收尾（关游戏/脚本），剩余任务不再启动，
+        queue_finished 事件带 result="timeout"。
         """
         parallel_plugins, serial_plugins = split_queue(plugins)
         total_serial = len(serial_plugins)
         n_parallel = len(parallel_plugins)
+        self._queue_deadline = (time.time() + self._queue_timeout_min * 60
+                                if self._queue_timeout_min > 0 else None)
         self._emit("queue_started", total=total_serial, parallel_total=n_parallel)
         if n_parallel:
             self._tlog("开始执行：共 %d 个游戏，其中 %d 个并行同时启动。"
                        % (len(plugins), n_parallel))
         else:
             self._tlog("开始串行执行，共 %d 个游戏。" % total_serial)
+        if self._queue_deadline is not None:
+            self._tlog("本次运行总时长上限：%s，到点自动结束并关闭仍在运行的游戏/脚本。"
+                       % self._queue_cap_text())
         self._log("")
 
         summary_rows = []
@@ -374,10 +410,17 @@ class Runner:
             t.start()
 
         stopped_early = False
+        timed_out = False
         for idx, p in enumerate(serial_plugins, 1):
             if self._stopped():
                 self._tlog("已被用户中止。", level=LEVEL_WARN)
                 stopped_early = True
+                break
+            if self._queue_timeout_expired():
+                self._tlog("[超时] 本次运行总时长已达上限（%s），剩余 %d 个游戏不再运行。"
+                           % (self._queue_cap_text(), total_serial - idx + 1),
+                           level=LEVEL_WARN)
+                timed_out = True
                 break
             name = p.get("name", p.get("id", "未知"))
             self._emit("task_started", index=idx, total=total_serial, name=name)
@@ -388,13 +431,18 @@ class Runner:
                 task_status = TASK_INCOMPLETE
             if task_status == TASK_INCOMPLETE:
                 incomplete += 1
-            summary_rows.append((name, task_status))
+            summary_rows.append((name, task_status, out.get("reward_text")))
             self._emit("task_finished", index=idx, total=total_serial, name=name, result=result,
-                       task_status=task_status)
+                       task_status=task_status, rewards=out.get("reward_text"))
             self._log("")
             if result == "stopped":
                 self._tlog("已被用户中止。", level=LEVEL_WARN)
                 stopped_early = True
+                break
+            if self._queue_timeout_expired():
+                self._tlog("[超时] 本次运行总时长已达上限（%s），剩余任务不再运行。"
+                           % self._queue_cap_text(), level=LEVEL_WARN)
+                timed_out = True
                 break
 
         # 串行队列结束（完成或被中止）后，等全部并行任务收尾
@@ -404,54 +452,70 @@ class Runner:
             self._tlog("已被用户中止。", level=LEVEL_WARN)
             stopped_early = True
 
-        for name, result, task_status in parallel_results:
+        for name, result, task_status, reward_text in parallel_results:
             if result in ("failed", "skipped"):
                 task_status = TASK_INCOMPLETE
             if task_status == TASK_INCOMPLETE:
                 incomplete += 1
-            summary_rows.append((name, task_status))
+            summary_rows.append((name, task_status, reward_text))
 
         if stopped_early:
             self._emit("queue_finished", result="stopped", total=total_serial)
             return
         self._log_daily_summary(summary_rows)
-        if incomplete:
+        if timed_out:
+            self._tlog("本次运行已达总时长上限（%s），队列提前结束：仍在运行的"
+                       "游戏/脚本已关闭，未运行的任务已跳过。"
+                       % self._queue_cap_text(), level=LEVEL_WARN)
+        elif incomplete:
             if n_parallel:
                 self._tlog("全部队列执行完毕：有 %d 个游戏任务未完成。" % incomplete, level=LEVEL_WARN)
             else:
                 self._tlog("串行队列执行完毕：有 %d 个游戏任务未完成。" % incomplete, level=LEVEL_WARN)
         else:
             self._tlog("全部任务执行完成。", level=LEVEL_OK)
-        self._emit("queue_finished", result="completed", total=total_serial)
+        self._emit("queue_finished",
+                   result="timeout" if timed_out else "completed", total=total_serial)
 
     def _run_parallel_plugin(self, j, p, results, lock, delay_sec):
         """并行任务线程体：错峰启动 → 执行 → 结果写入共享列表。"""
         name = p.get("name", p.get("id", "未知"))
+        reward_text = None
         if self._stopped():
             result, task_status = "stopped", TASK_UNKNOWN
         else:
             if delay_sec > 0:
                 self._tlog("[并行] %s 将在 %d 秒后启动..." % (name, int(delay_sec)))
                 self._sleep_interruptible(delay_sec)
-            self._emit("task_started", index=0, total=0, name=name, parallel=True)
-            out = {}
-            try:
-                result = self._run_one(j + 1, 0, p, parallel=True, out=out)
-                task_status = out.get("task_status") or TASK_UNKNOWN
-                if result in ("failed", "skipped"):
-                    task_status = TASK_INCOMPLETE
-            except Exception as e:
-                self._tlog("[失败] %s 发生错误：%s" % (name, e), level=LEVEL_ERROR)
-                result, task_status = "failed", TASK_INCOMPLETE
-            self._emit("task_finished", index=0, total=0, name=name, result=result,
-                       task_status=task_status, parallel=True)
+            if self._stopped():
+                result, task_status = "stopped", TASK_UNKNOWN
+            elif self._queue_timeout_expired():
+                # 错峰等待期间整轮总时长到点：不再拉起新的游戏/脚本
+                self._tlog("[并行] [超时] 本次运行总时长已达上限（%s），%s 不再启动。"
+                           % (self._queue_cap_text(), name), level=LEVEL_WARN)
+                result, task_status = "skipped", TASK_UNKNOWN
+            else:
+                self._emit("task_started", index=0, total=0, name=name, parallel=True)
+                out = {}
+                try:
+                    result = self._run_one(j + 1, 0, p, parallel=True, out=out)
+                    task_status = out.get("task_status") or TASK_UNKNOWN
+                    if result in ("failed", "skipped"):
+                        task_status = TASK_INCOMPLETE
+                except Exception as e:
+                    self._tlog("[失败] %s 发生错误：%s" % (name, e), level=LEVEL_ERROR)
+                    result, task_status = "failed", TASK_INCOMPLETE
+                reward_text = out.get("reward_text")
+                self._emit("task_finished", index=0, total=0, name=name, result=result,
+                           task_status=task_status, parallel=True, rewards=reward_text)
         with lock:
-            results.append((name, result, task_status))
+            results.append((name, result, task_status, reward_text))
 
     def _run_one(self, idx, total, p, parallel=False, out=None):
         name = p.get("name", p.get("id", "未知"))
         self._last_task_status = None
         self._tls.final_status = None
+        self._tls.reward_text = None
         if parallel:
             # 并行任务的所有日志行加名字前缀：多任务日志交错时仍可分辨归属
             self._tls.prefix = "[%s] " % name
@@ -468,6 +532,7 @@ class Runner:
                 self._tls.prefix = ""
             if out is not None:
                 out["task_status"] = getattr(self._tls, "final_status", None)
+                out["reward_text"] = getattr(self._tls, "reward_text", None)
 
     def _run_one_body(self, idx, total, p, name, event_base):
         self._stage("checking", "正在检查配置", **event_base)
@@ -507,17 +572,31 @@ class Runner:
         tick = watcher.poll if watcher else None
 
         if wait_mode == "helper":
-            # 等助手自己退出
+            # 等助手自己退出。四道兜底防「脚本失败后常驻不退」拖死整个队列：
+            #   (a) 总时长超 max_run_min（默认 DEFAULT_MAX_RUN_MIN 分钟）
+            #   (b) 日志出现失败证据且任务开启 abort_on_pending → 立即收尾
+            #   (c) 整轮运行总时长到 queue_timeout_min → 立即收尾并结束本轮
+            #   (d) 日志出现完成证据且任务开启 finish_on_done → 立即收尾
+            #      （MaaEnd 跑完不自动退出，等它退出纯浪费）
             self._stage("waiting", "等待助手运行完成", **event_base)
             self._tlog("[等待] 等待助手运行完成并自动退出...")
-            self._wait_until_all_gone(helper_procs, on_tick=tick)
+            wait_result = self._wait_until_all_gone(
+                helper_procs, on_tick=tick, timeout_min=self._max_run_min(p),
+                abort_on_pending=bool(p.get("abort_on_pending")),
+                watcher=watcher,
+                finish_on_done=bool(p.get("finish_on_done")))
             stopped = self._stopped()
+            self._handle_wait_anomaly(p, wait_result, stopped)
             task_status = self._report_task_result(p, watcher) or TASK_UNKNOWN
             # 收尾：脚本没帮忙关游戏时兜底关闭
             for gp in p.get("game_processes", []):
                 if _tasklist_running(gp):
                     _kill(gp, self._tlog, label="游戏")
             if not stopped:
+                if wait_result in ("timeout", "queue_timeout", "failed") and \
+                        task_status == TASK_UNKNOWN:
+                    # 强制收尾时日志给不出结论：宁可报未完成，也不假装完成
+                    task_status = TASK_INCOMPLETE
                 self._log_task_final(name, task_status, log_configured)
 
             return "stopped" if stopped else "completed"
@@ -529,7 +608,12 @@ class Runner:
         self._tlog("[等待] 游戏启动中（最多 %d 分钟）..." % timeout_min)
         appeared = self._wait_until_any_appear(game_procs, timeout_min, on_tick=tick)
         stopped = self._stopped()
-        if not stopped and not appeared:
+        wait_result = "gone"
+        if not stopped and self._queue_timeout_expired():
+            # 等游戏启动期间整轮总时长到点：不再等，也不再拉起后续任务
+            self._tlog("[超时] 本次运行总时长已达上限（%s），结束当前任务。"
+                       % self._queue_cap_text(), level=LEVEL_WARN)
+        elif not stopped and not appeared:
             self._tlog("[提示] 超时未检测到游戏进程，可能本次无任务或已直接结束，继续下一步。")
         elif not stopped:
             self._stage("running", "游戏运行中，等待任务完成", **event_base)
@@ -537,12 +621,34 @@ class Runner:
             # 启动前探测的多半是旧日志，游戏起来后监控应已跟随到当天新文件
             if watcher is not None and watcher.path and watcher.path != watcher_start_path:
                 self._tlog("[日志] 已跟随到脚本日志：%s" % watcher.path)
-            self._wait_until_all_gone(game_procs, on_tick=tick)
+            wait_result = self._wait_until_all_gone(
+                game_procs, on_tick=tick, timeout_min=self._max_run_min(p),
+                abort_on_pending=bool(p.get("abort_on_pending")),
+                watcher=watcher,
+                finish_on_done=bool(p.get("finish_on_done")))
             stopped = self._stopped()
+            if wait_result == "done" and not stopped:
+                self._tlog("[提示] 脚本日志已报告任务完成，结束等待并关闭游戏。")
+                for gp in game_procs:
+                    if _tasklist_running(gp):
+                        _kill(gp, self._tlog, label="游戏")
+            elif wait_result in ("timeout", "queue_timeout", "failed") and not stopped:
+                if wait_result == "failed":
+                    reason = "脚本日志已报告任务失败"
+                elif wait_result == "queue_timeout":
+                    reason = "本次运行总时长已达上限（%s）" % self._queue_cap_text()
+                else:
+                    reason = "等待游戏关闭超过 %d 分钟" % self._max_run_min(p)
+                self._tlog("[警告] %s，强制收尾并关闭游戏，继续后续任务。"
+                           % reason, level=LEVEL_WARN)
+                for gp in game_procs:
+                    if _tasklist_running(gp):
+                        _kill(gp, self._tlog, label="游戏")
         task_status = self._report_task_result(p, watcher)
         task_status = task_status or TASK_UNKNOWN
-        if not stopped and not appeared and task_status == TASK_UNKNOWN:
-            # 游戏进程从未出现，日志也无法给出结论：宁可报未完成，也不假装完成
+        if not stopped and task_status == TASK_UNKNOWN and (
+                not appeared or wait_result in ("timeout", "queue_timeout", "failed")):
+            # 游戏从未出现/强制收尾且日志无法给结论：宁可报未完成，也不假装完成
             task_status = TASK_INCOMPLETE
         # 收尾：关闭助手进程
         for hp in helper_procs:
@@ -586,7 +692,7 @@ class Runner:
     def _sleep_interruptible(self, seconds):
         deadline = time.time() + seconds
         while time.time() < deadline:
-            if self._stopped():
+            if self._stopped() or self._queue_timeout_expired():
                 return
             time.sleep(min(1.0, max(0.0, deadline - time.time())))
 
@@ -602,6 +708,7 @@ class Runner:
             daily_done_patterns=p.get("daily_done_patterns") or [],
             daily_pending_patterns=p.get("daily_pending_patterns") or [],
             stamina_patterns=p.get("stamina_patterns") or [],
+            reward_patterns=p.get("reward_patterns") or [],
         )
         if watcher.start():
             # glob 监控显示的是启动前探测到的文件（当天新日志多半还没生成），
@@ -668,6 +775,11 @@ class Runner:
         watcher.poll()  # 确保读完最后一截增量
         result = watcher.finish()
         name = p.get("name", p.get("id", "未知"))
+        # 数量行（reward_patterns 命中）压缩成短文本，供队列汇总行展示；
+        # 没配置或没命中则为 None（汇总行不追加 📦）。放在 sections 早退
+        # 之前：只配 reward_patterns 的插件也能把数量带上。
+        reward_compact = result.get("reward_compact") or []
+        self._tls.reward_text = " ".join(reward_compact) if reward_compact else None
 
         sections = []
         if p.get("daily_done_patterns"):
@@ -755,10 +867,12 @@ class Runner:
         """输出每个游戏脚本的最终结论：已完成 / 未完成（或无法判断）。"""
         self._last_task_status = task_status
         self._tls.final_status = task_status
+        reward = getattr(self._tls, "reward_text", None)
+        suffix = "　📦 %s" % reward if reward else ""
         if task_status == TASK_COMPLETED:
-            self._tlog("[任务完成] %s · 已完成" % name, level=LEVEL_OK)
+            self._tlog("[任务完成] %s · 已完成%s" % (name, suffix), level=LEVEL_OK)
         elif task_status == TASK_INCOMPLETE:
-            self._tlog("[任务未完成] %s · 未完成" % name, level=LEVEL_ERROR)
+            self._tlog("[任务未完成] %s · 未完成%s" % (name, suffix), level=LEVEL_ERROR)
         elif log_configured:
             self._tlog("[提示] %s 已结束，但无法从脚本日志确认任务是否完成。" % name, level=LEVEL_WARN)
         else:
@@ -774,16 +888,19 @@ class Runner:
         self._log("  每日奖励完成情况汇总", level=LEVEL_BLUE)
         self._log(bar, level=LEVEL_BLUE)
 
-        done = sum(1 for _, status in rows if status == TASK_COMPLETED)
-        incomplete = sum(1 for _, status in rows if status == TASK_INCOMPLETE)
+        done = sum(1 for _, status, *_ in rows if status == TASK_COMPLETED)
+        incomplete = sum(1 for _, status, *_ in rows if status == TASK_INCOMPLETE)
         unknown = len(rows) - done - incomplete
-        for name, status in rows:
+        for row in rows:
+            name, status = row[0], row[1]
+            reward = row[2] if len(row) > 2 else None
+            suffix = "　📦 %s" % reward if reward else ""
             if status == TASK_COMPLETED:
-                self._log("  ✅ 已完成 · %s" % name, level=LEVEL_OK)
+                self._log("  ✅ 已完成 · %s%s" % (name, suffix), level=LEVEL_OK)
             elif status == TASK_INCOMPLETE:
-                self._log("  ❌ 未完成 · %s" % name, level=LEVEL_ERROR)
+                self._log("  ❌ 未完成 · %s%s" % (name, suffix), level=LEVEL_ERROR)
             else:
-                self._log("  ⚠ 未能确认 · %s" % name, level=LEVEL_WARN)
+                self._log("  ⚠ 未能确认 · %s%s" % (name, suffix), level=LEVEL_WARN)
 
         self._log("  ──────────────────────────────────", level=LEVEL_BLUE)
         parts = ["完成 %d 个" % done]
@@ -796,6 +913,43 @@ class Runner:
         self._log(bar, level=LEVEL_BLUE)
         self._log("")
 
+    @staticmethod
+    def _max_run_min(p):
+        """单任务等待上限（分钟，支持小数）：max_run_min 配置优先，
+        否则 DEFAULT_MAX_RUN_MIN。"""
+        try:
+            value = float(p.get("max_run_min", 0) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else DEFAULT_MAX_RUN_MIN
+
+    def _handle_wait_anomaly(self, p, wait_result, stopped):
+        """helper 模式等待异常（超时/失败证据/完成证据）时的提示与清理。
+
+        脚本助手还挂着（超时）、已确认失败或已确认完成但常驻不退时，
+        把助手和游戏都收掉，后续任务才能正常串行，而不是被常驻脚本拖到天亮。
+        """
+        if stopped or wait_result not in ("timeout", "queue_timeout", "failed",
+                                          "done"):
+            return
+        if wait_result == "failed":
+            self._tlog("[警告] 脚本日志已报告任务失败，结束等待并清理进程。",
+                       level=LEVEL_WARN)
+        elif wait_result == "done":
+            self._tlog("[提示] 脚本日志已报告任务完成，结束等待并清理常驻进程。")
+        elif wait_result == "queue_timeout":
+            self._tlog("[警告] 本次运行总时长已达上限（%s），强制收尾当前任务。"
+                       % self._queue_cap_text(), level=LEVEL_WARN)
+        else:
+            self._tlog("[警告] 等待超过 %d 分钟仍未结束，疑似脚本异常后常驻"
+                       "不退，强制收尾。" % self._max_run_min(p), level=LEVEL_WARN)
+        for hp in p.get("helper_processes", []):
+            if _tasklist_running(hp):
+                _kill(hp, self._tlog)
+        for gp in p.get("game_processes", []):
+            if _tasklist_running(gp):
+                _kill(gp, self._tlog, label="游戏")
+
     def _wait_until_any_appear(self, procs, timeout_min, on_tick=None):
         if on_tick:
             on_tick()  # 即使进程列表为空也至少 poll 一次，避免日志完全没被读
@@ -803,7 +957,7 @@ class Runner:
             return False
         deadline = time.time() + timeout_min * 60
         while time.time() < deadline:
-            if self._stopped():
+            if self._stopped() or self._queue_timeout_expired():
                 return False
             if on_tick:
                 on_tick()
@@ -813,18 +967,40 @@ class Runner:
             time.sleep(2)
         return False
 
-    def _wait_until_all_gone(self, procs, on_tick=None):
+    def _wait_until_all_gone(self, procs, on_tick=None, timeout_min=None,
+                             abort_on_pending=False, watcher=None,
+                             finish_on_done=False):
+        """等待进程全部消失，返回等待结局：
+        "gone"（正常退出）/ "stopped"（用户停止）/ "timeout"（超过
+        timeout_min 分钟）/ "queue_timeout"（整轮运行总时长到上限）/
+        "done"（日志出现完成证据且 finish_on_done 开启，脚本常驻不退）/
+        "failed"（脚本日志出现失败证据且 abort_on_pending 开启）。
+
+        timeout_min 为空时保持旧行为（无限等）；失败证据判定需要
+        watcher 配合（log_watcher 的 has_pending_evidence）。
+        """
         if on_tick:
             on_tick()  # 即使进程列表为空也至少 poll 一次
         if not procs:
-            return
+            return "gone"
+        deadline = (time.time() + timeout_min * 60) if timeout_min else None
         while True:
             if self._stopped():
-                return
+                return "stopped"
             if on_tick:
                 on_tick()
             if not any(_tasklist_running(proc) for proc in procs):
-                return
+                return "gone"
+            if (finish_on_done and watcher is not None
+                    and watcher.has_done_evidence()):
+                return "done"
+            if self._queue_timeout_expired():
+                return "queue_timeout"
+            if (abort_on_pending and watcher is not None
+                    and watcher.has_pending_evidence()):
+                return "failed"
+            if deadline is not None and time.time() >= deadline:
+                return "timeout"
             time.sleep(5)
 
 

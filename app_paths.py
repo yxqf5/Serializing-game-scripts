@@ -10,9 +10,20 @@ def is_frozen():
 
 
 def data_dir():
-    """可写数据目录：plugins、settings.json（exe 同目录）。"""
+    """可写数据目录：plugins、settings.json。
+
+    打包(onedir)后 exe 在「一键长草助手Qt」子文件夹里,而配置历来放在工程根
+    目录(与源码版/tkinter 版共用);若上一层目录已有配置则沿用,保持共用。
+    把整个文件夹拷去别处当绿色版用时,上一层没有配置,数据就地放在 exe 旁边。
+    """
     if is_frozen():
-        return os.path.dirname(os.path.abspath(sys.executable))
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        parent = os.path.dirname(exe_dir)
+        for cand in (exe_dir, parent):
+            if (os.path.isfile(os.path.join(cand, "settings.json"))
+                    or os.path.isdir(os.path.join(cand, "plugins"))):
+                return cand
+        return exe_dir
     return os.path.dirname(os.path.abspath(__file__))
 
 

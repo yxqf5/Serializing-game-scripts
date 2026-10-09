@@ -69,7 +69,7 @@ class TestRunnerSkip(unittest.TestCase):
         killed = []
 
         class StopWhileWaitingRunner(rc.Runner):
-            def _wait_until_all_gone(self, procs, on_tick=None):
+            def _wait_until_all_gone(self, procs, on_tick=None, **kwargs):
                 stop.set()
 
         plugin = {

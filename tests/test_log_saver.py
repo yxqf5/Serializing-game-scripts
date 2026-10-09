@@ -50,6 +50,20 @@ class TestBuildMarkdown(unittest.TestCase):
         self.assertIn("用户停止", md)
         self.assertIn("- 未启动任何游戏", md)
 
+    def test_build_run_markdown_reward_lines(self):
+        """3 元组任务行在摘要里追加 📦 领取资源；2 元组行保持原样。"""
+        start = datetime.datetime(2026, 8, 13, 5, 0, 0)
+        md = ls.build_run_markdown(
+            1, start, start, "completed",
+            [("明日方舟", "completed", "龙门币×40000 声望×1728"),
+             ("终末地", "incomplete", None),
+             ("绝区零", "completed")],
+            ["x"])
+        self.assertIn("- ✅ 明日方舟　📦 龙门币×40000 声望×1728", md)
+        self.assertIn("- ❌ 终末地\n", md)
+        self.assertNotIn("终末地　📦", md)
+        self.assertIn("- ✅ 绝区零\n", md)
+
 
 class TestAppendAndCleanup(unittest.TestCase):
     def test_append_creates_file_with_header_and_divider(self):

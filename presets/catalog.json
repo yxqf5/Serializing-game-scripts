@@ -4,7 +4,10 @@
     {
       "id": "genshin",
       "name": "原神",
-      "game_processes": ["YuanShen.exe", "GenshinImpact.exe"],
+      "game_processes": [
+        "YuanShen.exe",
+        "GenshinImpact.exe"
+      ],
       "doc_url": "https://www.bettergi.com/",
       "download_url": "https://github.com/babalae/better-genshin-impact/releases",
       "scripts": [
@@ -12,14 +15,21 @@
           "id": "bettergi_onedragon",
           "name": "BetterGI · 一条龙",
           "launcher_filename": "BetterGI.exe",
-          "launcher_globs": ["**/BetterGI/BetterGI.exe", "**/BetterGI.exe"],
+          "launcher_globs": [
+            "**/BetterGI/BetterGI.exe",
+            "**/BetterGI.exe"
+          ],
           "launcher_hints": [
             "E:\\Games\\py\\BetterGI\\BetterGI.exe",
             "C:\\BetterGI\\BetterGI.exe"
           ],
-          "args": ["startOneDragon"],
+          "args": [
+            "startOneDragon"
+          ],
           "wait_mode": "game",
-          "helper_processes": ["BetterGI.exe"],
+          "helper_processes": [
+            "BetterGI.exe"
+          ],
           "start_timeout_min": 15,
           "setup_checklist": [
             "在 BetterGI：设置 → 一条龙 → 结束后操作 → 关闭游戏",
@@ -32,7 +42,9 @@
     {
       "id": "hsr",
       "name": "崩坏：星穹铁道",
-      "game_processes": ["StarRail.exe"],
+      "game_processes": [
+        "StarRail.exe"
+      ],
       "doc_url": "https://m7a.top/",
       "download_url": "https://github.com/moesnow/March7thAssistant/releases",
       "scripts": [
@@ -47,9 +59,15 @@
           "launcher_hints": [
             "E:\\Games\\py\\March7thAssistant_full\\March7th Launcher.exe"
           ],
-          "args": ["main", "-e"],
+          "args": [
+            "main",
+            "-e"
+          ],
           "wait_mode": "game",
-          "helper_processes": ["March7th Launcher.exe", "March7th Assistant.exe"],
+          "helper_processes": [
+            "March7th Launcher.exe",
+            "March7th Assistant.exe"
+          ],
           "start_timeout_min": 15,
           "setup_checklist": [
             "config.yaml：after_finish: Exit（完成后退出游戏）",
@@ -62,9 +80,11 @@
     {
       "id": "zzz",
       "name": "绝区零",
-      "game_processes": ["ZenlessZoneZero.exe"],
-          "doc_url": "https://one-dragon.com/zzz/zh/home.html",
-          "download_url": "https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon/releases",
+      "game_processes": [
+        "ZenlessZoneZero.exe"
+      ],
+      "doc_url": "https://one-dragon.com/zzz/zh/home.html",
+      "download_url": "https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon/releases",
       "scripts": [
         {
           "id": "onedragon",
@@ -77,9 +97,14 @@
           "launcher_hints": [
             "E:\\Games\\py\\zzz\\OneDragon-Launcher.exe"
           ],
-          "args": ["-o", "--close-game"],
+          "args": [
+            "-o",
+            "--close-game"
+          ],
           "wait_mode": "game",
-          "helper_processes": ["OneDragon-Launcher.exe"],
+          "helper_processes": [
+            "OneDragon-Launcher.exe"
+          ],
           "start_timeout_min": 15,
           "setup_checklist": [
             "在 OneDragon 界面勾选需要的一条龙应用"
@@ -99,14 +124,19 @@
           "id": "maa_gui",
           "name": "MAA · 一键长草（MuMu/ADB）",
           "launcher_filename": "MAA.exe",
-          "launcher_globs": ["**/MAA.exe", "**/MAA-v*/MAA.exe"],
+          "launcher_globs": [
+            "**/MAA.exe",
+            "**/MAA-v*/MAA.exe"
+          ],
           "launcher_hints": [
             "D:\\新建文件夹\\Google\\MAA-v5.16.8-win-x64\\MAA.exe",
             "D:\\Google\\MAA-v5.16.8-win-x64\\MAA.exe"
           ],
           "args": [],
           "wait_mode": "helper",
-          "helper_processes": ["MAA.exe"],
+          "helper_processes": [
+            "MAA.exe"
+          ],
           "parallel_default": true,
           "start_timeout_min": 15,
           "setup_checklist": [
@@ -121,7 +151,9 @@
     {
       "id": "endfield",
       "name": "明日方舟：终末地",
-      "game_processes": ["Endfield.exe"],
+      "game_processes": [
+        "Endfield.exe"
+      ],
       "doc_url": "https://github.com/MaaXYZ/MaaEnd",
       "download_url": "https://github.com/MaaXYZ/MaaEnd/releases",
       "scripts": [
@@ -129,30 +161,49 @@
           "id": "maaend_gui",
           "name": "MaaEnd · 一键长草（PC 端）",
           "launcher_filename": "MaaEnd.exe",
-          "launcher_globs": ["**/MaaEnd.exe", "**/MaaEnd/MaaEnd.exe"],
+          "launcher_globs": [
+            "**/MaaEnd.exe",
+            "**/MaaEnd/MaaEnd.exe"
+          ],
           "launcher_hints": [
             "E:\\Games\\py\\MaaEnd\\MaaEnd.exe"
           ],
           "args": [],
           "wait_mode": "helper",
-          "helper_processes": ["MaaEnd.exe"],
+          "helper_processes": [
+            "MaaEnd.exe"
+          ],
           "start_timeout_min": 15,
+          "abort_on_pending": true,
+          "daily_done_patterns": [
+            "收尾任务已提交",
+            "kind: tasks-completed"
+          ],
+          "daily_pending_patterns": [
+            "任务启动失败",
+            "任务启动异常",
+            "未找到窗口"
+          ],
           "pre_launcher": "E:\\open\\Hypergryph Launcher\\games\\Arknights Endfield\\Endfield.exe",
           "pre_args": [],
-          "pre_delay_sec": 30,
+          "pre_delay_sec": 90,
           "setup_checklist": [
             "MaaEnd：设置 → 启动后自动开始任务",
             "MaaEnd：任务末尾添加后置「结束进程 Endfield.exe」+「退出 MaaEnd」",
             "编辑页高级选项：前置程序填终末地游戏本体 Endfield.exe（MaaEnd 自身启动游戏有 bug）"
           ],
-          "notes": "MaaEnd 无法自行开游戏：助手先启动 Endfield.exe，等 30 秒再启动 MaaEnd，等它自己退出。"
+          "notes": "MaaEnd 无法自行开游戏：助手先启动 Endfield.exe，等 90 秒（冷启动窗口建立较慢）再启动 MaaEnd，等它自己退出；日志出现「任务启动失败」时立即收尾，不无限等待。",
+          "finish_on_done": true
         }
       ]
     },
     {
       "id": "wuwa",
       "name": "鸣潮",
-      "game_processes": ["Client-Win64-Shipping.exe", "Wuthering Waves.exe"],
+      "game_processes": [
+        "Client-Win64-Shipping.exe",
+        "Wuthering Waves.exe"
+      ],
       "doc_url": "https://github.com/ok-oldking/ok-wuthering-waves",
       "download_url": "https://github.com/ok-oldking/ok-wuthering-waves/releases",
       "scripts": [
@@ -160,15 +211,24 @@
           "id": "okww_daily",
           "name": "ok-ww · 日常一条龙",
           "launcher_filename": "ok-ww.exe",
-          "launcher_globs": ["**/ok-ww.exe", "**/ok-wuthering-waves/**/ok-ww.exe"],
+          "launcher_globs": [
+            "**/ok-ww.exe",
+            "**/ok-wuthering-waves/**/ok-ww.exe"
+          ],
           "launcher_hints": [
             "E:\\Games\\py\\ok-ww\\ok-ww.exe",
             "C:\\Program Files\\ok-ww\\ok-ww.exe",
             "D:\\Games\\ok-ww\\ok-ww.exe"
           ],
-          "args": ["-t", "1", "-e"],
+          "args": [
+            "-t",
+            "1",
+            "-e"
+          ],
           "wait_mode": "game",
-          "helper_processes": ["ok-ww.exe"],
+          "helper_processes": [
+            "ok-ww.exe"
+          ],
           "start_timeout_min": 20,
           "setup_checklist": [
             "在 ok-ww 任务列表中将「日常一条龙」放在第 1 项（对应 -t 1）",
@@ -190,14 +250,23 @@
           "id": "m9a_cli",
           "name": "M9A · MaaPiCli 一键日常",
           "launcher_filename": "MaaPiCli.exe",
-          "launcher_globs": ["**/MaaPiCli.exe", "**/M9A*/MaaPiCli.exe"],
+          "launcher_globs": [
+            "**/MaaPiCli.exe",
+            "**/M9A*/MaaPiCli.exe"
+          ],
           "launcher_hints": [
             "E:\\Games\\py\\M9A\\MaaPiCli.exe",
             "E:\\Games\\py\\M9A\\MaaPiCli\\MaaPiCli.exe"
           ],
-          "args": ["-d"],
+          "args": [
+            "-d"
+          ],
           "wait_mode": "helper",
-          "helper_processes": ["MaaPiCli.exe", "MFAAvalonia.exe", "MXU.exe"],
+          "helper_processes": [
+            "MaaPiCli.exe",
+            "MFAAvalonia.exe",
+            "MXU.exe"
+          ],
           "start_timeout_min": 20,
           "setup_checklist": [
             "先用 MFAAvalonia/MXU 图形界面配置 MaaPiCli 任务队列（含日常与「关闭游戏」）",

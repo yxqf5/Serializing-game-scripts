@@ -503,6 +503,8 @@ class MainWindow(QMainWindow):
                 color = t["err"]
             elif result == "stopped":
                 color = t["sub"]
+            elif result == "timeout":
+                color = t["err"]
             else:
                 color = t["ok"]
         else:

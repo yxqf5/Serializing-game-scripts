@@ -183,6 +183,50 @@ class TestOrchestration(unittest.TestCase):
             display_ctrl.current_resolution = orig
             display_ctrl.set_resolution = setres
 
+    def test_apply_restore_failure_keeps_pending_on_noop(self):
+        """恢复失败且当前已是目标分辨率:不得清除原始分辨率记录。"""
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            json.dump({"w": 2560, "h": 1600}, f)
+        orig = display_ctrl.current_resolution
+        setres = display_ctrl.set_resolution
+        try:
+            display_ctrl.current_resolution = lambda: (1920, 1080)
+            display_ctrl.set_resolution = lambda w, h: (False, "切换失败")
+            ok, msg = display_ctrl.apply_for_run(1920, 1080)
+            self.assertFalse(ok)
+            self.assertIn("下次启动", msg)
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"w": 2560, "h": 1600})   # 记录仍在
+        finally:
+            display_ctrl.current_resolution = orig
+            display_ctrl.set_resolution = setres
+
+    def test_apply_restore_failure_keeps_pending_on_switch(self):
+        """恢复失败但本次切换成功:state 保留原始值,不被当前分辨率覆盖。"""
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            json.dump({"w": 2560, "h": 1600}, f)
+        orig = display_ctrl.current_resolution
+        setres = display_ctrl.set_resolution
+        try:
+            display_ctrl.current_resolution = lambda: (1920, 1080)
+            calls = []
+
+            def fake_set(w, h):
+                calls.append((w, h))
+                if (w, h) == (2560, 1600):   # 恢复旧原始值失败
+                    return (False, "切换失败")
+                return (True, "ok")          # 本次切换目标分辨率成功
+
+            display_ctrl.set_resolution = fake_set
+            ok, _ = display_ctrl.apply_for_run(1680, 1050)
+            self.assertTrue(ok)
+            self.assertEqual(calls, [(2560, 1600), (1680, 1050)])
+            with open(self.state_file, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"w": 2560, "h": 1600})   # 原始值未被覆盖
+        finally:
+            display_ctrl.current_resolution = orig
+            display_ctrl.set_resolution = setres
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 
 def _theme_of(settings):
-    return theme.THEMES.get(settings.get("theme")) or theme.THEMES[theme.DEFAULT_THEME]
+    return theme.current(settings)
 
 
 class AddPage(QWidget):
@@ -421,7 +421,8 @@ class AddPage(QWidget):
                   "start_timeout_min", "notes", "doc_url",
                   "pre_launcher", "pre_args", "pre_delay_sec",
                   "log_file", "log_encoding", "daily_done_patterns",
-                  "daily_pending_patterns", "stamina_patterns"):
+                  "daily_pending_patterns", "stamina_patterns",
+                  "abort_on_pending"):
             if k in parsed:
                 self._fill_overrides[k] = parsed[k]
 
