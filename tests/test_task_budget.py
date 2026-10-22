@@ -96,6 +96,48 @@ class TestCollectTaskRecords(unittest.TestCase):
         out = rs.task_success_minutes(rs.collect_task_records(self.log_dir))
         self.assertEqual(out, {"游戏A": [15.0, 9.0]})   # 失败的 B 不参与
 
+    def test_interleaved_parallel_serial_blocks(self):
+        """并行任务与串行任务的日志行交错时,耗时按游戏名正确归属。
+
+        旧实现用单个 cur 指针:并块 A 的结论行会把「正在等待的串行块 S」
+        提前闭合,S 的耗时被记成 A 的,预算统计随之失真(预算偏小会把
+        正常任务误杀)。真实形态:并行块先开,串行块后开,先收的是串行块。
+        """
+        now = datetime.datetime(2026, 10, 10, 6, 0, 0)
+        lines = [
+            "[05:00:00] 开始执行：共 2 个游戏，其中 1 个并行同时启动。",
+            "[并行B] [05:00:00] ========== ⇉ [并行] 并行B ==========",
+            "[05:00:03] ========== (1/1) 串行A ==========",
+            "[05:00:10] [启动] a.exe",
+            "[05:23:00] [任务完成] 串行A · 已完成",
+            "[并行B] [05:41:00] [任务完成] 并行B · 已完成",
+        ]
+        record = log_saver.build_run_markdown(
+            1, datetime.datetime(2026, 10, 10, 5, 0, 0), now, "completed",
+            [("串行A", "completed"), ("并行B", "completed")], lines)
+        log_saver.append_run_record(self.log_dir, record, now=now)
+        records = rs.collect_task_records(self.log_dir)
+        by_name = {r["name"]: r["minutes"] for r in records}
+        self.assertEqual(len(records), 2)
+        self.assertAlmostEqual(by_name["串行A"], 22.95)  # 05:00:03 → 05:23:00
+        self.assertAlmostEqual(by_name["并行B"], 41.0)   # 05:00:00 → 05:41:00
+
+    def test_same_day_second_run_same_game_overwrites_pending(self):
+        """同一天同名游戏连跑两次:每个标题行开启新块,旧未决块被覆盖。"""
+        now = datetime.datetime(2026, 10, 10, 12, 0, 0)
+        lines = [
+            "[08:00:00] ========== (1/1) 游戏A ==========",
+            "[08:30:00] [任务完成] 游戏A · 已完成",
+            "[11:00:00] ========== (1/1) 游戏A ==========",
+            "[11:10:00] [任务完成] 游戏A · 已完成",
+        ]
+        record = log_saver.build_run_markdown(
+            1, datetime.datetime(2026, 10, 10, 8, 0, 0), now, "completed",
+            [("游戏A", "completed")], lines)
+        log_saver.append_run_record(self.log_dir, record, now=now)
+        records = rs.collect_task_records(self.log_dir)
+        self.assertEqual([r["minutes"] for r in records], [30.0, 10.0])
+
 
 class TestSuggestBudget(unittest.TestCase):
     def test_insufficient_samples(self):

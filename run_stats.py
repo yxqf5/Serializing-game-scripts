@@ -168,9 +168,11 @@ TASK_TAIL_PAD_MIN = 15
 #   并行: [游戏名] [HH:MM:SS] ========== ⇉ [并行] 游戏名 ==========
 #   成功: [HH:MM:SS] [任务完成] 游戏名 · 已完成
 #   失败: [HH:MM:SS] [任务未完成] 游戏名 · 未完成
+# 结论行自身带游戏名,块归属按名字匹配——并行任务的行会与串行任务交错,
+# 单指针无法跟踪并发块(旧的 cur 指针会把 A 的耗时记到 B 头上)。
 _TASK_TS_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2})\]")
-_TASK_DONE_RE = re.compile(r"\[任务完成\].*·\s*已完成")
-_TASK_FAIL_RE = re.compile(r"\[任务未完成\]")
+_TASK_DONE_NAME_RE = re.compile(r"\[任务完成\]\s*(.+?)\s*·")
+_TASK_FAIL_NAME_RE = re.compile(r"\[任务未完成\]\s*(.+?)\s*(?:·|$)")
 
 
 def _task_header_name(line):
@@ -189,6 +191,21 @@ def _task_header_name(line):
     return name.strip() or None
 
 
+def _task_conclusion_name(line):
+    """结论行 → (游戏名, 是否成功);非结论行返回 (None, None)。
+
+    成功/失败结论行自身都带游戏名(「[任务完成] 名字 · 已完成」),
+    从行内解析,与块标题按名字配对,交错书写也能正确归属。
+    """
+    m = _TASK_DONE_NAME_RE.search(line)
+    if m:
+        return m.group(1).strip(), True
+    m = _TASK_FAIL_NAME_RE.search(line)
+    if m:
+        return (m.group(1) or "").strip(), False
+    return None, None
+
+
 def collect_task_records(log_dir):
     """读取全部日志,返回按时间升序的任务块记录列表。
 
@@ -196,39 +213,45 @@ def collect_task_records(log_dir):
     时间戳,终点 = 「[任务完成]/[任务未完成]」结论行时间戳(与 Runner 单
     任务预算的计时口径一致:含前置启动、等待启动、运行与收尾全过程)。
     没有结论行的块(用户中止/日志截断)丢弃;并行任务行带线程名前缀,
-    时间戳不在行首,所以用搜索而非行首匹配。
+    时间戳不在行首,所以用搜索而非行首匹配。并行任务与串行任务的行会
+    交错,未决块按游戏名各自跟踪(pending dict),互不串块。
     """
     records = []
-    for name in reversed(log_saver.list_log_days(log_dir)):
-        path = os.path.join(log_dir, name)
+    for fname in reversed(log_saver.list_log_days(log_dir)):
+        path = os.path.join(log_dir, fname)
         try:
             with open(path, "r", encoding="utf-8") as f:
                 text = f.read()
         except OSError:
             continue
-        cur = None  # (name, start_dt)
+        pending = {}   # 游戏名 → 块起始 datetime
         for line in text.splitlines():
             ts = _TASK_TS_RE.search(line)
             if not ts:
                 continue
+            t = datetime.datetime.strptime(ts.group(1), "%H:%M:%S")
             hdr = _task_header_name(line)
             if hdr:
-                cur = (hdr, datetime.datetime.strptime(ts.group(1), "%H:%M:%S"))
+                pending[hdr] = t   # 同名旧块未收尾(中止/截断):新块覆盖
                 continue
-            if cur is None:
+            task_name, ok = _task_conclusion_name(line)
+            if task_name is None:
                 continue
-            if _TASK_DONE_RE.search(line) or _TASK_FAIL_RE.search(line):
-                task_name, start = cur
-                end = datetime.datetime.strptime(ts.group(1), "%H:%M:%S")
-                if end < start:  # 任务块跨午夜
-                    end += datetime.timedelta(days=1)
-                records.append({
-                    "date": name[:10],
-                    "name": task_name,
-                    "minutes": (end - start).total_seconds() / 60.0,
-                    "ok": bool(_TASK_DONE_RE.search(line)),
-                })
-                cur = None
+            if not task_name and len(pending) == 1:
+                # 极旧格式结论行没带名字:唯一未决块兜底
+                task_name = next(iter(pending))
+            start = pending.pop(task_name, None)
+            if start is None:
+                continue
+            end = t
+            if end < start:  # 任务块跨午夜
+                end += datetime.timedelta(days=1)
+            records.append({
+                "date": fname[:10],
+                "name": task_name,
+                "minutes": (end - start).total_seconds() / 60.0,
+                "ok": ok,
+            })
     return records
 
 
