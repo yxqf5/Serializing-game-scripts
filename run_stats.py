@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""运行日志统计:从 logs/*.md 估算「正常完整运行」耗时(纯逻辑,与界面解耦)。
+"""运行日志统计:从 logs/*.md 估算耗时(纯逻辑,与界面解耦)。
 
-用于「单轮运行总时长上限」的默认值与一键重置:
-- 只统计结果为「全部完成」的运行记录(队列自然跑完且没有任务未完成)。
-- 只统计游戏数等于日志中最大队列的记录,过滤掉只补跑一两个游戏的短记录。
-- 用户停止/启动失败/部分未完成的记录不代表正常耗时,不参与统计。
+两类口径:
+1. 整轮「正常完整运行」耗时 → 单轮运行总时长上限(queue_timeout_min)的
+   默认值与一键重置:
+   - 只统计结果为「全部完成」的运行记录(队列自然跑完且没有任务未完成)。
+   - 只统计游戏数等于日志中最大队列的记录,过滤掉只补跑一两个游戏的短记录。
+   - 用户停止/启动失败/部分未完成的记录不代表正常耗时,不参与统计。
+2. 单个游戏(任务块)的成功耗时 → 该游戏的单任务超时预算
+   (resolve_task_budgets):「任务完成 · 已完成」的块才算成功;失败/卡死
+   的块不参与,避免把异常耗时当成正常水位。
 
 设置键:settings.json 的 queue_timeout_min(整数分钟;0 = 不限制)。
 """
@@ -140,6 +145,146 @@ def resolve_queue_timeout_min(settings, log_dir):
     if fallback is None:
         fallback = FALLBACK_TIMEOUT_MIN
     return normalize_timeout_min(settings.get(QUEUE_TIMEOUT_KEY), default=fallback)
+
+
+# ---------- 单游戏(任务块)耗时统计 ----------
+
+# 参与统计的最近成功次数:太老的记录不能代表当前版本的游戏耗时
+TASK_WINDOW = 12
+# 成功样本少于该次数时不给预算(样本不足,宁可用宽松的旧兜底)
+TASK_MIN_SAMPLES = 3
+# 预算下限(分钟):正常几分钟的游戏也得给启动波动留余量
+TASK_MIN_BUDGET_MIN = 20
+# 预算上限(分钟):再慢的游戏超过 1.5 小时都按异常收尾(整轮还有总上限兜底)
+TASK_MAX_BUDGET_MIN = 90
+# 成功耗时超过中位数该倍数视为「拖尾异常」(日常早完成但没收尾被记成
+# 长耗时,如 March7th 2026-10-05~09 完成后不关游戏干等到上限)
+TASK_OUTLIER_RATIO = 3.0
+# 去拖尾后最慢成功之上再留的固定余量(分钟)
+TASK_TAIL_PAD_MIN = 15
+
+# 任务块行(Runner 输出、log_saver 原样保存):
+#   串行: [HH:MM:SS] ========== (1/3) 游戏名 ==========
+#   并行: [游戏名] [HH:MM:SS] ========== ⇉ [并行] 游戏名 ==========
+#   成功: [HH:MM:SS] [任务完成] 游戏名 · 已完成
+#   失败: [HH:MM:SS] [任务未完成] 游戏名 · 未完成
+_TASK_TS_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2})\]")
+_TASK_DONE_RE = re.compile(r"\[任务完成\].*·\s*已完成")
+_TASK_FAIL_RE = re.compile(r"\[任务未完成\]")
+
+
+def _task_header_name(line):
+    """任务块标题行 → 游戏名;非标题行返回 None。
+
+    标题行按连续「=」切段,取中间段并去掉序号「(1/3)」与「⇉ [并行]」前缀。
+    """
+    if "=" * 5 not in line:
+        return None
+    parts = re.split(r"={5,}", line)
+    if len(parts) < 3:
+        return None
+    name = parts[1].strip()
+    name = re.sub(r"^\(\d+/\d+\)\s*", "", name)
+    name = re.sub(r"^⇉\s*\[并行\]\s*", "", name)
+    return name.strip() or None
+
+
+def collect_task_records(log_dir):
+    """读取全部日志,返回按时间升序的任务块记录列表。
+
+    每条:{"date", "name", "minutes", "ok"}。块起点 = 「==========' 标题行
+    时间戳,终点 = 「[任务完成]/[任务未完成]」结论行时间戳(与 Runner 单
+    任务预算的计时口径一致:含前置启动、等待启动、运行与收尾全过程)。
+    没有结论行的块(用户中止/日志截断)丢弃;并行任务行带线程名前缀,
+    时间戳不在行首,所以用搜索而非行首匹配。
+    """
+    records = []
+    for name in reversed(log_saver.list_log_days(log_dir)):
+        path = os.path.join(log_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        cur = None  # (name, start_dt)
+        for line in text.splitlines():
+            ts = _TASK_TS_RE.search(line)
+            if not ts:
+                continue
+            hdr = _task_header_name(line)
+            if hdr:
+                cur = (hdr, datetime.datetime.strptime(ts.group(1), "%H:%M:%S"))
+                continue
+            if cur is None:
+                continue
+            if _TASK_DONE_RE.search(line) or _TASK_FAIL_RE.search(line):
+                task_name, start = cur
+                end = datetime.datetime.strptime(ts.group(1), "%H:%M:%S")
+                if end < start:  # 任务块跨午夜
+                    end += datetime.timedelta(days=1)
+                records.append({
+                    "date": name[:10],
+                    "name": task_name,
+                    "minutes": (end - start).total_seconds() / 60.0,
+                    "ok": bool(_TASK_DONE_RE.search(line)),
+                })
+                cur = None
+    return records
+
+
+def task_success_minutes(records):
+    """任务记录 → {游戏名: [成功耗时(分钟), ...]}(按时间升序)。"""
+    out = {}
+    for r in records:
+        if r.get("ok"):
+            out.setdefault(r["name"], []).append(r["minutes"])
+    return out
+
+
+def suggest_task_budget_min(minutes):
+    """一个游戏的最近成功耗时列表 → 单任务超时预算(分钟);样本不足返回 None。
+
+    口径:取最近 TASK_WINDOW 次成功;先剔除超过中位数 TASK_OUTLIER_RATIO
+    倍的拖尾样本(完成但没收尾的长记录,不代表真实任务时长),再按
+    max(平均×2, 最慢+TASK_TAIL_PAD_MIN) 给出,夹在 [20, 90] 分钟。
+    """
+    if len(minutes) < TASK_MIN_SAMPLES:
+        return None
+    recent = minutes[-TASK_WINDOW:]
+    med = statistics.median(recent)
+    trimmed = recent
+    if len(recent) >= 5:
+        trimmed = [v for v in recent if v <= med * TASK_OUTLIER_RATIO]
+        if len(trimmed) < TASK_MIN_SAMPLES:  # 全是拖尾:退回原样本,宁松勿紧
+            trimmed = recent
+    budget = max(statistics.mean(trimmed) * 2,
+                 max(trimmed) + TASK_TAIL_PAD_MIN,
+                 TASK_MIN_BUDGET_MIN)
+    return int(round(min(budget, TASK_MAX_BUDGET_MIN)))
+
+
+def resolve_task_budgets(log_dir, names=None):
+    """从日志得出各游戏的单任务超时预算。
+
+    返回 {游戏名: {"min": 预算分钟, "avg": 近期平均分钟(一位小数), "n": 样本数}}。
+    names 给定时只返回列表内的游戏(插件名匹配);统计不出预算的游戏不含在内,
+    这些任务维持旧的宽松兜底(DEFAULT_MAX_RUN_MIN/插件 max_run_min)。
+    """
+    wanted = set(names) if names is not None else None
+    out = {}
+    for task_name, minutes in task_success_minutes(collect_task_records(log_dir)).items():
+        if wanted is not None and task_name not in wanted:
+            continue
+        budget = suggest_task_budget_min(minutes)
+        if budget is None:
+            continue
+        recent = minutes[-TASK_WINDOW:]
+        out[task_name] = {
+            "min": budget,
+            "avg": round(statistics.mean(recent), 1),
+            "n": len(recent),
+        }
+    return out
 
 
 def format_minutes(m):

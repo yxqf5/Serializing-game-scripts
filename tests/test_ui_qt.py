@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ui_qt 离屏冒烟测试:不依赖显示器,验证主窗口构建/页面切换/日志上限/定时任务。"""
 import datetime
+import json
 import os
 import sys
 import unittest
@@ -9,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import schedule_core  # noqa: E402
-from PySide6.QtCore import Qt, QTime  # noqa: E402
+from PySide6.QtCore import QEvent, Qt, QTime  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication, QComboBox, QDialog, QSizePolicy, QSpinBox, QTimeEdit,
 )
@@ -442,6 +443,356 @@ class TestWheelGuard(unittest.TestCase):
         combo.addItems(["a", "b", "c"])
         QApplication.sendEvent(combo, self._wheel())
         self.assertEqual(combo.currentIndex(), 0)
+
+    def test_unfocused_slider_ignores_wheel(self):
+        from PySide6.QtWidgets import QSlider
+        s = QSlider(Qt.Orientation.Horizontal)
+        s.setRange(0, 99)
+        s.setValue(5)
+        QApplication.sendEvent(s, self._wheel())
+        self.assertEqual(s.value(), 5, "无焦点滑杆不应被滚轮改值")
+
+    def test_focused_slider_still_steps(self):
+        from PySide6.QtWidgets import QSlider
+        s = QSlider(Qt.Orientation.Horizontal)
+        s.setRange(0, 99)
+        s.setValue(5)
+        s.show()   # 离屏模式下未显示的控件拿不到焦点
+        s.setFocus()
+        self.app.processEvents()
+        QApplication.sendEvent(s, self._wheel())
+        # QAbstractSlider 滚轮一次走 3×singleStep(跟随系统 wheelScrollLines)
+        self.assertEqual(s.value(), 8, "点选后的滑杆滚轮应正常调值")
+
+    @staticmethod
+    def _press():
+        from PySide6.QtCore import QPointF
+        from PySide6.QtGui import QMouseEvent
+        return QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(1, 1),
+                           QPointF(1, 1), Qt.MouseButton.LeftButton,
+                           Qt.MouseButton.LeftButton,
+                           Qt.KeyboardModifier.NoModifier)
+
+    def _armed_spin(self):
+        """返回(宿主窗口, 已点选的数字框, 同窗口的空白点击区)。"""
+        from PySide6.QtWidgets import QWidget
+        host = QWidget()
+        spin = QSpinBox()
+        spin.setRange(0, 99)
+        spin.setValue(5)
+        blank = QWidget()
+        from PySide6.QtWidgets import QVBoxLayout
+        lay = QVBoxLayout(host)
+        lay.addWidget(spin)
+        lay.addWidget(blank)
+        host.show()
+        spin.setFocus()
+        self.app.processEvents()
+        self.assertTrue(spin.hasFocus(), "测试前置:数字框应已点选")
+        return host, spin, blank
+
+    def test_click_elsewhere_disarms_focused_spinbox(self):
+        """点选数字框后再点页面空白:滚轮不再改值(点选态随点击解除)。"""
+        host, spin, blank = self._armed_spin()
+        try:
+            QApplication.sendEvent(blank, self._press())
+            self.assertFalse(spin.hasFocus(), "点击别处后应解除点选")
+            QApplication.sendEvent(spin, self._wheel())
+            self.assertEqual(spin.value(), 5, "解除点选后滚轮不应改值")
+        finally:
+            host.close()
+
+    def test_wheel_elsewhere_disarms_focused_spinbox(self):
+        """点选数字框后把滚轮滚到别处:滚轮不再改值(点选态随滚动解除)。"""
+        host, spin, blank = self._armed_spin()
+        try:
+            QApplication.sendEvent(blank, self._wheel())
+            self.assertFalse(spin.hasFocus(), "滚轮滚到别处后应解除点选")
+            QApplication.sendEvent(spin, self._wheel())
+            self.assertEqual(spin.value(), 5, "解除点选后滚轮不应改值")
+        finally:
+            host.close()
+
+    def test_click_inside_keeps_spinbox_armed(self):
+        """点击/滚轮落在点选控件自己身上:维持点选,滚轮照常步进。"""
+        host, spin, _ = self._armed_spin()
+        try:
+            QApplication.sendEvent(spin, self._press())
+            QApplication.sendEvent(spin, self._wheel())
+            self.assertEqual(spin.value(), 6, "点选状态下滚轮应正常步进")
+        finally:
+            host.close()
+
+    def test_popup_wheel_not_blocked(self):
+        """下拉弹层展开时在弹层列表里滚动:过滤器不拦截(弹层滚动是选择操作)。
+
+        弹层展开后焦点落在弹层列表(独立弹窗)上,列表不是值控件,滚轮应原样
+        送达且焦点不被过滤器动过。
+        """
+        combo = QComboBox()
+        combo.addItems(["a", "b", "c"])
+        combo.resize(120, 24)
+        combo.show()
+        combo.setFocus()
+        self.app.processEvents()
+        combo.showPopup()
+        self.app.processEvents()
+        view = combo.view()
+        try:
+            self.assertTrue(view.hasFocus(), "弹层展开后焦点应在弹层列表上")
+            QApplication.sendEvent(view, self._wheel())
+            self.assertTrue(view.hasFocus(), "弹层内滚动后焦点应保持不变")
+        finally:
+            combo.hidePopup()
+            combo.close()
+
+    def test_real_click_arms_spinbox(self):
+        """真实点击路径(经窗口系统派发,焦点策略生效)点选后滚轮步进。"""
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QWidget, QVBoxLayout
+        host = QWidget()
+        spin = QSpinBox()
+        spin.setRange(0, 99)
+        spin.setValue(5)
+        lay = QVBoxLayout(host)
+        lay.addWidget(spin)
+        host.show()
+        self.app.processEvents()
+        try:
+            QTest.mouseClick(spin, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            fw = QApplication.focusWidget()
+            self.assertIsNotNone(fw, "点击后应有控件获得焦点")
+            self.assertIs(widgets._owning_value_widget(fw), spin,
+                          "点击后的焦点应归属数字框")
+            QApplication.sendEvent(spin, self._wheel())
+            self.assertEqual(spin.value(), 6, "真实点击点选后滚轮应正常步进")
+        finally:
+            host.close()
+
+
+class TestWheelGuardPages(unittest.TestCase):
+    """滚轮防误改集成验证:真实设置页/玻璃调参面板控件 + 页面照常滚屏。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        widgets.install_wheel_guard(cls.app)
+        from ui_qt.app import MainWindow
+        cls.win = MainWindow()
+        # 深拷贝快照:集成测试会触发真实控件信号,写盘全部拦下,收尾整体还原
+        cls._orig_settings = json.loads(json.dumps(cls.win.settings))
+        cls._orig_save = cls.win.save_settings_soon
+        cls.win.save_settings_soon = lambda: None
+        cls.win.show()
+        cls.app.processEvents()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.win.save_settings_soon = cls._orig_save
+        cls.win.close()
+        cls.win.settings.clear()
+        cls.win.settings.update(cls._orig_settings)
+
+    @staticmethod
+    def _wheel(delta=120):
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QWheelEvent
+        return QWheelEvent(QPointF(5, 5), QPointF(5, 5), QPoint(),
+                           QPoint(0, delta), Qt.MouseButton.NoButton,
+                           Qt.KeyboardModifier.NoModifier,
+                           Qt.ScrollPhase.ScrollUpdate, False)
+
+    def _settings_page(self):
+        self.win.go("settings")
+        self.app.processEvents()
+        return self.win.pages["settings"]
+
+    def test_settings_values_untouched_and_page_scrolls(self):
+        """扫过设置页全部值控件滚轮不改值,且滚轮转发后页面真的滚起来。"""
+        page = self._settings_page()
+        self.win.resize(940, 660)   # 压到最小尺寸,让设置页有滚动余量
+        self.app.processEvents()
+        bar = page._scroll.verticalScrollBar()
+        self.assertGreater(bar.maximum(), 0, "前置:该窗口尺寸下设置页应有滚动余量")
+        bar.setValue(0)
+        checks = (
+            (page._close_combo, "currentIndex"),
+            (page._font_combo, "currentIndex"),
+            (page._res_combo, "currentIndex"),
+            (page._sched_count, "value"),
+            (page._notify_port, "value"),
+        )
+        before = [getattr(w, attr)() for w, attr in checks]
+        before_time = page._sched_time.time()
+        for w, _ in checks:
+            QApplication.sendEvent(w, self._wheel(120))
+            QApplication.sendEvent(w, self._wheel(-120))
+        for (w, attr), v0 in zip(checks, before):
+            self.assertEqual(getattr(w, attr)(), v0,
+                             "%s 未点选时滚轮不应改值" % w.__class__.__name__)
+        self.assertEqual(page._sched_time.time(), before_time,
+                         "QTimeEdit 未点选时滚轮不应改时间")
+        # 无焦点滚轮被转发给父级:滚动条应向下移动
+        QApplication.sendEvent(page._notify_port, self._wheel(-120))
+        self.assertGreater(bar.value(), 0, "无焦点滚轮应转发成页面滚动")
+
+    def test_armed_spinbox_steps_then_click_elsewhere_disarms(self):
+        """设置页数字框:点选后滚轮步进,点了页面空白后滚轮不再改值。"""
+        page = self._settings_page()
+        spin = page._sched_count
+        spin.setFocus()
+        self.app.processEvents()
+        v0 = spin.value()
+        QApplication.sendEvent(spin, self._wheel(120))
+        self.assertEqual(spin.value(), v0 + 1, "点选后滚轮应正常步进")
+        # 点击页面空白(页头说明文字)→ 解除点选
+        QApplication.sendEvent(page._desc, TestWheelGuard._press())
+        self.app.processEvents()
+        self.assertFalse(spin.hasFocus(), "点击别处后应解除点选")
+        QApplication.sendEvent(spin, self._wheel(120))
+        self.assertEqual(spin.value(), v0 + 1, "点了别处后滚轮不应再改值")
+
+    def test_glass_panel_sliders_untouched_by_unfocused_wheel(self):
+        """玻璃调参面板滑杆:未点选时滚轮不改值,玻璃参数不被写入。"""
+        from ui_qt.glass_tune import GlassTunePanel
+        panel = GlassTunePanel(self.win)
+        panel.show()
+        self.app.processEvents()
+        try:
+            glass0 = dict(self.win.settings.get("glass", {}))
+            for key, (slider, _lbl, _fmt) in panel._sliders.items():
+                v0 = slider.value()
+                QApplication.sendEvent(slider, self._wheel(120))
+                QApplication.sendEvent(slider, self._wheel(-120))
+                self.assertEqual(slider.value(), v0,
+                                 "玻璃面板滑杆「%s」未点选时滚轮不应改值" % key)
+            self.assertEqual(dict(self.win.settings.get("glass", {})), glass0,
+                             "未点选时玻璃参数不应被写入 settings")
+        finally:
+            panel.hide()
+            panel.deleteLater()
+
+
+class TestSettingsTaskCaps(unittest.TestCase):
+    """设置页「单轮运行时长上限」的展开区:按任务数动态生成各行时长设置。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+        from ui_qt.app import MainWindow
+        cls.win = MainWindow()
+        cls._orig_settings = dict(cls.win.settings)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.win.settings.clear()
+        cls.win.settings.update(cls._orig_settings)
+        cls.win.close()
+
+    def setUp(self):
+        self.page = self.win.pages["settings"]
+
+    def _row_of(self, plugin):
+        return next(s for p, s in self.page._task_cap_rows if p is plugin)
+
+    def test_rows_follow_plugin_count(self):
+        """配几个任务就显示几行:任务增删后重建,行数跟着变。"""
+        fake = {"name": "测试任务甲", "id": "fake_a", "enabled": False}
+        before = len(self.page._task_cap_rows)
+        self.assertEqual(before, len(self.win.plugins))
+        self.win.plugins.append(fake)
+        try:
+            self.page._rebuild_task_cap_rows()
+            self.assertEqual(len(self.page._task_cap_rows), before + 1)
+        finally:
+            self.win.plugins.remove(fake)
+            self.page._rebuild_task_cap_rows()
+        self.assertEqual(len(self.page._task_cap_rows), before)
+
+    def test_value_writes_and_clears(self):
+        """填正数写插件 max_run_min,改回 0(自动)清除手动值。"""
+        fake = {"name": "测试任务乙", "id": "fake_b"}
+        self.win.plugins.append(fake)
+        try:
+            self.page._rebuild_task_cap_rows()
+            row = self._row_of(fake)
+            self.assertEqual(row.value(), 0)          # 默认「自动」
+            row.setValue(45)
+            self.assertEqual(fake.get("max_run_min"), 45)
+            row.setValue(0)
+            self.assertNotIn("max_run_min", fake)
+        finally:
+            self.win.plugins.remove(fake)
+            self.page._rebuild_task_cap_rows()
+
+    def test_limit_follows_total_cap(self):
+        """单任务上限不能超过单轮总时长:总时长改小,行上限与当前值被夹住。"""
+        fake = {"name": "测试任务丙", "id": "fake_c", "max_run_min": 100}
+        self.win.plugins.append(fake)
+        spin = self.page._cap_spin
+        spin.blockSignals(True)
+        old_cap = spin.value()
+        try:
+            spin.setValue(60)
+            self.page._rebuild_task_cap_rows()
+            row = self._row_of(fake)
+            self.assertEqual(row.maximum(), 60)
+            self.assertEqual(row.value(), 60)          # 100 被夹到 60
+            spin.setValue(300)
+            self.page._apply_task_cap_limits()
+            self.assertEqual(row.maximum(), 300)
+        finally:
+            spin.setValue(old_cap)
+            spin.blockSignals(False)
+            self.win.plugins.remove(fake)
+            self.page._rebuild_task_cap_rows()
+
+    def test_toggle_and_refresh_rebuild(self):
+        """展开/收起切换可见性;refresh() 也会按最新任务列表重建。"""
+        self.assertFalse(self.page._task_cap_frame.isVisibleTo(self.page._task_cap_frame.parent()))
+        self.page._task_cap_check.setChecked(True)
+        self.assertTrue(self.page._task_cap_frame.isVisibleTo(self.page._task_cap_frame.parent()))
+        self.page._task_cap_check.setChecked(False)
+        self.page.refresh()
+        self.assertEqual(len(self.page._task_cap_rows), len(self.win.plugins))
+
+    def test_toggle_and_refresh_rebuild(self):
+        """展开/收起切换可见性;refresh() 也会按最新任务列表重建。"""
+        self.assertFalse(self.page._task_cap_frame.isVisibleTo(self.page._task_cap_frame.parent()))
+        self.page._task_cap_check.setChecked(True)
+        self.assertTrue(self.page._task_cap_frame.isVisibleTo(self.page._task_cap_frame.parent()))
+        self.page._task_cap_check.setChecked(False)
+        self.page.refresh()
+        self.assertEqual(len(self.page._task_cap_rows), len(self.win.plugins))
+
+    def test_spin_width_fits_widest_content(self):
+        """大字体(如用户 12pt)下调节框宽度按「888 分钟」自适应,
+        不再出现「25」丢失「分钟」后缀的截断(2026-10-18 截图实测)。"""
+        fake = {"name": "测试任务丁", "id": "fake_d", "max_run_min": 25}
+        self.win.plugins.append(fake)
+        try:
+            self.page._rebuild_task_cap_rows()
+            row = self._row_of(fake)
+            fm = row.fontMetrics()
+            self.assertGreaterEqual(
+                row.minimumWidth(),
+                fm.horizontalAdvance("888 分钟") + 30)
+            # 收尾:移除假插件并恢复行列表
+        finally:
+            self.win.plugins.remove(fake)
+            self.page._rebuild_task_cap_rows()
+
+    def test_repeated_rebuild_leaves_no_ghost_rows(self):
+        """反复重建(进出设置页/反复展开)不得残留旧行控件叠影:
+        旧行若不销毁,会在原位置继续绘制,与新行重合(2026-10-18 实测)。"""
+        for _ in range(4):
+            self.page._rebuild_task_cap_rows()
+        # 处理挂起的 deleteLater
+        from PySide6.QtCore import QEvent
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        spins = self.page._task_cap_frame.findChildren(QSpinBox)
+        self.assertEqual(len(spins), len(self.win.plugins))
 
 
 if __name__ == "__main__":

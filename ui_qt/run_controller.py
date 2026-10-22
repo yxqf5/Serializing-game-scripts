@@ -203,10 +203,15 @@ class RunController(QObject):
                 # 平均耗时给出（run_stats），0 = 不限制
                 queue_cap = run_stats.resolve_queue_timeout_min(
                     self.settings, LOG_DIR)
+                # 各游戏的单任务超时预算：按日志里各自的成功耗时统计给出，
+                # 单个游戏卡住时按自己的上限提前收尾，不拖到整轮总上限
+                task_budgets = run_stats.resolve_task_budgets(
+                    LOG_DIR, [p.get("name") for p in active])
                 runner = runner_core.Runner(self._enqueue_log, self.stop_event,
                                             self._enqueue_run_event,
                                             daily_state_file=DAILY_STATE_FILE,
-                                            queue_timeout_min=queue_cap)
+                                            queue_timeout_min=queue_cap,
+                                            task_budgets=task_budgets)
                 try:
                     runner.run_all(active)
                 except Exception as e:

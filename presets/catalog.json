@@ -152,7 +152,8 @@
       "id": "endfield",
       "name": "明日方舟：终末地",
       "game_processes": [
-        "Endfield.exe"
+        "Endfield.exe",
+        "Games.exe"
       ],
       "doc_url": "https://github.com/MaaXYZ/MaaEnd",
       "download_url": "https://github.com/MaaXYZ/MaaEnd/releases",
@@ -185,15 +186,13 @@
             "任务启动异常",
             "未找到窗口"
           ],
-          "pre_launcher": "E:\\open\\Hypergryph Launcher\\games\\Arknights Endfield\\Endfield.exe",
-          "pre_args": [],
-          "pre_delay_sec": 90,
           "setup_checklist": [
+            "MaaEnd：升级到 v2.33.0 及以上（v2.33 新增「启动游戏（PC）」前置任务）",
+            "MaaEnd：任务队列开头添加前置任务「🚀启动游戏（PC）」（区服国服；启动器路径自动判断失败时手动填官方启动器 Launcher.exe 完整路径）",
             "MaaEnd：设置 → 启动后自动开始任务",
-            "MaaEnd：任务末尾添加后置「结束进程 Endfield.exe」+「退出 MaaEnd」",
-            "编辑页高级选项：前置程序填终末地游戏本体 Endfield.exe（MaaEnd 自身启动游戏有 bug）"
+            "MaaEnd：任务末尾添加后置「结束进程 Endfield.exe」+「退出 MaaEnd」"
           ],
-          "notes": "MaaEnd 无法自行开游戏：助手先启动 Endfield.exe，等 90 秒（冷启动窗口建立较慢）再启动 MaaEnd，等它自己退出；日志出现「任务启动失败」时立即收尾，不无限等待。完成证据含旧版「收尾任务已提交」/「kind: tasks-completed」与新版（v2.31+）「收到停止自身请求」（任务队列末尾「退出 MaaEnd」触发的自停）。",
+          "notes": "终末地 2026-10-17 更新加入父进程校验：Endfield.exe 必须由官方启动器拉起，直接启动游戏本体会弹「请通过官方启动器打开游戏」。需 MaaEnd v2.33+：由其前置任务「启动游戏（PC）」打开官方启动器并自动点击开始游戏；游戏助手只启动 MaaEnd.exe 等它自己退出，不要配置前置程序直启 Endfield.exe。abort_on_pending：日志出现「任务启动失败」立即收尾；finish_on_done：完成证据（tasks-completed/收尾任务已提交/收到停止自身请求）出现即提前收尾。",
           "finish_on_done": true
         }
       ]

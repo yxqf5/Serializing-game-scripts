@@ -1,50 +1,65 @@
 @echo off
 setlocal EnableExtensions
-chcp 65001 >nul
 cd /d "%~dp0"
 
-rem æ‰“åŒ… Qt(PySide6)ç‰ˆç•Œé¢:ç”Ÿæˆ ä¸€é”®é•¿è‰åŠ©æ‰‹Qt æ–‡ä»¶å¤¹(onedir,å¯åŠ¨å¿«;å‘å¸ƒæ—¶åŽ‹ç¼©æˆ zip)
+rem ´ò°ü Qt(PySide6)°æ½çÃæ:Éú³É Ò»¼ü³¤²ÝÖúÊÖQt ÎÄ¼þ¼Ð(onedir,Æô¶¯¿ì;·¢²¼Ê±Ñ¹Ëõ³É zip)
 set "PY="
 if exist "%USERPROFILE%\miniconda3\python.exe" set "PY=%USERPROFILE%\miniconda3\python.exe"
 if not defined PY for /f "delims=" %%P in ('where python 2^>nul') do if not defined PY set "PY=%%P"
 if not defined PY (
-    echo æœªæ‰¾åˆ° Pythonï¼Œè¯·å…ˆå®‰è£… miniconda æˆ–æŠŠ python åŠ å…¥ PATH
+    echo Î´ÕÒµ½ Python£¬ÇëÏÈ°²×° miniconda »ò°Ñ python ¼ÓÈë PATH
     pause
     exit /b 1
 )
 
-echo [1/3] è¯­æ³•æ£€æŸ¥...
-"%PY%" -m py_compile "runner_core.py" "log_watcher.py" "assistant_setup.py" "preset_resolver.py" "preset_catalog.py" "preflight.py" "schedule_core.py" "notify_core.py" "display_ctrl.py" "power_ctrl.py" "game_resolution.py" "ui_qt\theme.py" "ui_qt\core_glue.py" "ui_qt\run_controller.py" "ui_qt\app.py" "ui_qt\home_page.py" "ui_qt\log_panel.py" "ui_qt\add_page.py" "ui_qt\edit_page.py" "ui_qt\wizard_page.py" "ui_qt\settings_page.py" "ui_qt\help_page.py" "ui_qt\dialogs.py" "æ¸¸æˆåŠ©æ‰‹Qt.pyw"
+echo [1/3] Óï·¨¼ì²é...
+"%PY%" -m py_compile "runner_core.py" "log_watcher.py" "assistant_setup.py" "preset_resolver.py" "preset_catalog.py" "preflight.py" "schedule_core.py" "notify_core.py" "display_ctrl.py" "power_ctrl.py" "game_resolution.py" "ui_qt\theme.py" "ui_qt\core_glue.py" "ui_qt\run_controller.py" "ui_qt\app.py" "ui_qt\home_page.py" "ui_qt\log_panel.py" "ui_qt\add_page.py" "ui_qt\edit_page.py" "ui_qt\wizard_page.py" "ui_qt\settings_page.py" "ui_qt\help_page.py" "ui_qt\dialogs.py" "ui_qt\widgets.py" "ui_qt\glass.py" "ui_qt\glass_tune.py" "ÓÎÏ·ÖúÊÖQt.pyw"
 if errorlevel 1 (
-    echo è¯­æ³•æ£€æŸ¥å¤±è´¥ï¼Œè¯·å…ˆä¿®å¤ä¸Šé¢çš„æŠ¥é”™å†æ‰“åŒ…
+    echo Óï·¨¼ì²éÊ§°Ü£¬ÇëÏÈÐÞ¸´ÉÏÃæµÄ±¨´íÔÙ´ò°ü
     pause
     exit /b 1
 )
 
-echo [2/3] æ‰“åŒ… onedir æ–‡ä»¶å¤¹ï¼ˆçº¦ 3-5 åˆ†é’Ÿï¼‰...
-"%PY%" -m PyInstaller --noconfirm --clean "ä¸€é”®é•¿è‰åŠ©æ‰‹Qt.spec"
+echo [2/3] ´ò°ü onedir ÎÄ¼þ¼Ð£¨Ô¼ 3-5 ·ÖÖÓ£©...
+"%PY%" -m PyInstaller --noconfirm --clean "Ò»¼ü³¤²ÝÖúÊÖQt.spec"
 if errorlevel 1 (
-    echo æ‰“åŒ…å¤±è´¥
+    echo ´ò°üÊ§°Ü
     pause
     exit /b 1
 )
 
-echo [3/3] å¤åˆ¶åˆ°ç¨‹åºç›®å½•...
-copy /Y "ä½¿ç”¨è¯´æ˜Ž.txt" "dist\ä¸€é”®é•¿è‰åŠ©æ‰‹Qt\ä½¿ç”¨è¯´æ˜Ž.txt" >nul
-rem robocopy è¿”å›žç  0-7 éƒ½ç®—æˆåŠŸï¼Œ>=8 æ‰æ˜¯å¤±è´¥;/R:1 /W:1 æ–‡ä»¶è¢«å ç”¨æ—¶å¿«é€Ÿå¤±è´¥
-rem (é»˜è®¤ä¼šé‡è¯•ä¸€ç™¾ä¸‡æ¬¡ä¸”æ— ä»»ä½•è¾“å‡º,çœ‹èµ·æ¥åƒå¡æ­»)
-robocopy "dist\ä¸€é”®é•¿è‰åŠ©æ‰‹Qt" "ä¸€é”®é•¿è‰åŠ©æ‰‹Qt" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
+echo [3/3] ¸´ÖÆµ½³ÌÐòÄ¿Â¼...
+rem ÏÈ¼ì²âÖúÊÖÊÇ·ñÔÚÔËÐÐ£ºÔËÐÐÖÐ»»×°»á°ëÍ¾Ê§°Ü£¬°Ñ²¿ÊðÄ¿Â¼Åª³ÉÒ»°ëÐÂÒ»°ë¾É
+powershell -NoProfile -Command "if (Get-Process -Name 'Ò»¼ü³¤²ÝÖúÊÖQt' -ErrorAction SilentlyContinue) { exit 1 }"
+if errorlevel 1 (
+    echo ¼ì²âµ½ÖúÊÖÕýÔÚÔËÐÐ£¬ÒÑÌø¹ý»»×°£¬²»Ó°Ïì´ò°ü½á¹û¡£
+    echo ÐÂ°æ±¾ÒÑ¾ÍÐ÷£º dist\Ò»¼ü³¤²ÝÖúÊÖQt\
+    echo ÇëÏÈÍêÈ«ÍË³öÖúÊÖ [ÍÐÅÌÍ¼±êÓÒ¼ü-ÍË³ö]£¬ÔÙÖØÐÂÔËÐÐ±¾½Å±¾Íê³É²¿Êð¡£
+    pause
+    exit /b 0
+)
+copy /Y "Ê¹ÓÃËµÃ÷.txt" "dist\Ò»¼ü³¤²ÝÖúÊÖQt\Ê¹ÓÃËµÃ÷.txt" >nul
+rem robocopy ·µ»ØÂë 0-7 ¶¼Ëã³É¹¦£¬>=8 ²ÅÊÇÊ§°Ü;/R:1 /W:1 ÎÄ¼þ±»Õ¼ÓÃÊ±¿ìËÙÊ§°Ü
+rem (Ä¬ÈÏ»áÖØÊÔÒ»°ÙÍò´ÎÇÒÎÞÈÎºÎÊä³ö,¿´ÆðÀ´Ïñ¿¨ËÀ)
+robocopy "dist\Ò»¼ü³¤²ÝÖúÊÖQt" "Ò»¼ü³¤²ÝÖúÊÖQt" /MIR /R:1 /W:1 /NFL /NDL /NJH /NJS /NP
 if errorlevel 8 (
-    echo å¤åˆ¶å¤±è´¥ï¼šå¤šæ•°æ˜¯åŠ©æ‰‹æ­£åœ¨è¿è¡Œï¼Œexe/DLL è¢«å ç”¨æ— æ³•è¦†ç›–ã€‚
-    echo è¯·å…ˆå®Œå…¨é€€å‡ºåŠ©æ‰‹ï¼ˆæ‰˜ç›˜å›¾æ ‡å³é”® â†’ é€€å‡ºï¼‰ï¼Œå†é‡æ–°è¿è¡Œæœ¬è„šæœ¬ã€‚
+    echo ¸´ÖÆÊ§°Ü£ºÖúÊÖ¿ÉÄÜÔÚ¸´ÖÆÆÚ¼ä±»Æô¶¯£¬exe/DLL ±»Õ¼ÓÃÎÞ·¨¸²¸Ç¡£
+    echo ÇëÏÈÍêÈ«ÍË³öÖúÊÖ£¬ÔÙÖØÐÂÔËÐÐ±¾½Å±¾Íê³É²¿Êð¡£
+    pause
+    exit /b 1
+)
+rem »»×°×Ô¼ì£º²¿ÊðÄ¿Â¼µÄ exe ±ØÐëÓë dist ÍêÈ«Ò»ÖÂ£¬·ñÔòÊÇ»ìºÏ×´Ì¬£¬²»ÄÜ¾ÍÕâÑùÆô¶¯
+for %%F in ("dist\Ò»¼ü³¤²ÝÖúÊÖQt\Ò»¼ü³¤²ÝÖúÊÖQt.exe") do set "SRC_SIZE=%%~zF"
+for %%F in ("Ò»¼ü³¤²ÝÖúÊÖQt\Ò»¼ü³¤²ÝÖúÊÖQt.exe") do set "DST_SIZE=%%~zF"
+if not "%SRC_SIZE%"=="%DST_SIZE%" (
+    echo ¾¯¸æ£º²¿ÊðÄ¿Â¼µÄ exe Óë dist ²»Ò»ÖÂ£¬ÉÏ´Î¿ÉÄÜÓÐÎÄ¼þ±»Õ¼ÓÃÎ´¸²¸Ç¡£
+    echo ÇëÍêÈ«ÍË³öÖúÊÖºóÖØÐÂÔËÐÐ±¾½Å±¾£¬Ö±µ½²»ÔÙ³öÏÖ±¾¾¯¸æ¡£
     pause
     exit /b 1
 )
 echo.
-echo å®Œæˆã€‚è¾“å‡ºï¼š
-echo   ä¸€é”®é•¿è‰åŠ©æ‰‹Qt\ä¸€é”®é•¿è‰åŠ©æ‰‹Qt.exe ï¼ˆè¿žåŒ _internal æ–‡ä»¶å¤¹ä¸€èµ·ä½¿ç”¨ï¼‰
-echo   dist\ä¸€é”®é•¿è‰åŠ©æ‰‹Qt\
+echo Íê³É£¬ÐÂ°æ±¾ÒÑ²¿Êðµ½ Ò»¼ü³¤²ÝÖúÊÖQt\ £¬¿ÉÒÔÆô¶¯ÖúÊÖÁË¡£
 echo.
-echo åˆ†å‘æ—¶æŠŠæ•´ä¸ªã€Œä¸€é”®é•¿è‰åŠ©æ‰‹Qtã€æ–‡ä»¶å¤¹åŽ‹ç¼©æˆ zipã€‚
+echo ·Ö·¢Ê±°ÑÕû¸ö¡¸Ò»¼ü³¤²ÝÖúÊÖQt¡¹ÎÄ¼þ¼ÐÑ¹Ëõ³É zip¡£
 echo.
 pause

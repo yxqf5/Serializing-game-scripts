@@ -268,9 +268,11 @@ class TestFinishOnDone(unittest.TestCase):
         self.assertEqual(events[-1].get("result"), "completed")
 
     def test_without_finish_on_done_keeps_old_behaviour(self):
-        """未开启:完成证据不触发收尾,等单任务超时才强制收尾(旧行为)。"""
+        """未开启:完成证据不触发收尾,等单任务上限才强制收尾(旧行为;
+        显式 max_run_min 现在也是整任务硬上限,到点报「判定为卡住」)。"""
         text, _events, _killed = self._run(max_run_min=0.0001)
-        self.assertIn("疑似脚本异常后常驻", text)
+        self.assertIn("强制收尾", text)
+        self.assertNotIn("结束等待并清理常驻进程", text)
         self.assertNotIn("脚本日志已报告任务完成", text)
         # 收尾时日志已有完成证据:仍按已完成判定,不冤枉为未完成
         self.assertIn("[任务完成] T1 · 已完成", text)

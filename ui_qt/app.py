@@ -80,6 +80,63 @@ def _set_app_user_model_id():
         pass
 
 
+def _install_error_capture(log_dir=None):
+    """把槽内异常/stderr 落到 <log_dir>\\界面错误.log，让“点了没反应”有据可查。
+
+    打包版（无控制台）里 sys.stderr 是 None，PySide6 对槽内异常只往
+    stderr 打一份 traceback 就吞掉——历史对话框空列表那次排查正是拿不到
+    它才无从定位。源码版控制台输出照旧（tee 到文件），打包版则全落文件。
+    """
+    log_dir = log_dir or glue.LOG_DIR
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "界面错误.log")
+        fh = open(path, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        return
+    import threading
+    import traceback
+
+    fh.write("\n===== 会话开始 %s ｜ PySide6 %s / Python %s =====\n" % (
+        datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        __import__("PySide6").__version__, sys.version.split()[0]))
+
+    class _Tee:
+        """同时写留档文件与原流；任一侧失败不影响另一侧。"""
+
+        def __init__(self, first, second):
+            self._first, self._second = first, second
+
+        def write(self, text):
+            try:
+                self._first.write(text)
+            except Exception:
+                pass
+            return self._second.write(text) if self._second is not None else len(text)
+
+        def flush(self):
+            for s in (self._first, self._second):
+                try:
+                    if s is not None:
+                        s.flush()
+                except Exception:
+                    pass
+
+    def _hook(typ, value, tb):
+        fh.write("--- 未捕获异常 %s ---\n" % datetime.datetime.now()
+                 .strftime("%Y-%m-%d %H:%M:%S"))
+        traceback.print_exception(typ, value, tb, file=fh)
+
+    sys.excepthook = _hook
+    threading.excepthook = lambda args: _hook(args.exc_type, args.exc_value,
+                                              args.exc_traceback)
+    if sys.stderr is None or not hasattr(sys.stderr, "write"):
+        # 打包版（无控制台）stderr 为 None，直接换成留档文件
+        sys.stderr = fh
+    else:
+        sys.stderr = _Tee(fh, sys.stderr)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1174,6 +1231,8 @@ def main(argv=None) -> int:
     smoke = "--smoke" in argv
     _set_app_user_model_id()
     settings = glue.load_settings()
+    # 槽内异常/stderr 留档:打包版无控制台,这类故障此前完全无迹可查
+    _install_error_capture()
     app = QApplication(argv)
     # 滚轮防误改:鼠标扫过未点选的下拉/数字/时间控件时不改值,改为滚动页面
     widgets.install_wheel_guard(app)

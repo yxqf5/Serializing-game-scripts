@@ -10,7 +10,8 @@ from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox,
-    QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QWidget,
+    QDial, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider,
+    QWidget,
 )
 
 from ui_qt import theme
@@ -20,26 +21,92 @@ _EXE_ICON_CACHE = {}
 
 
 class WheelFocusGuard(QObject):
-    """滚轮防误改:未获得焦点的下拉框/数字框/时间控件不响应滚轮。
+    """滚轮防误改:未点选的值控件不响应滚轮;点选状态只维持到下一次点击/滚动别处。
 
     Qt 会把滚轮事件派发给鼠标所指的控件,鼠标扫过 QComboBox/QSpinBox/
-    QTimeEdit 时不需要点选就能改值——设置页的定时时间、端口等被滚轮
-    误改就是这个通病。此过滤器在控件无焦点时把滚轮转发给父级:外层
-    滚动区域照常滚屏,控件的值不动;点选控件(获得焦点)后滚轮仍正常
-    步进。经 app.installEventFilter 全局安装,对全部页面生效。
+    QTimeEdit/QSlider 时不需要点选就能改值——设置页的定时时间、液态玻璃
+    调参面板的滑杆被滚轮误改就是这个通病。规则:
+
+    - 控件无焦点:滚轮转发给父级(外层滚动区域照常滚屏),控件值不动;
+    - 点选控件(获得焦点)后:滚轮正常步进/调值;
+    - 点选状态不常驻:此后任何一次鼠标按下落在控件范围之外(点了页面空白、
+      其他控件),或滚轮滚到本窗口其他位置,立即取消其焦点——避免焦点
+      一直挂在控件上,回头扫过又被滚轮悄悄改值。落在其他窗口(下拉弹层、
+      菜单等弹窗)的滚动不解除:弹层内滚动是正常选择操作。
+
+    经 app.installEventFilter 全局安装,对全部页面生效。
     """
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # 最近一次按下事件的首个投递目标:控件忽略按下后,Qt 会把(翻译过的)
+        # 同一次按下继续发给父级——新目标是旧目标的祖先且中间无其他事件,
+        # 即为同一次按下的向上传播,不算「点了别处」。
+        self._press_target = None
+
     def eventFilter(self, obj, event):
-        if (event.type() == QEvent.Type.Wheel
-                and isinstance(obj, (QComboBox, QAbstractSpinBox))
-                and not obj.hasFocus()):
-            parent = obj.parentWidget()
-            if parent is not None:
-                QApplication.sendEvent(parent, event)
-            else:
-                event.ignore()
-            return True
+        et = event.type()
+        if et == QEvent.Type.Wheel:
+            self._press_target = None
+            self._disarm_focused(obj)
+            if (_is_value_widget(obj)
+                    and _owning_value_widget(QApplication.focusWidget()) is not obj):
+                parent = obj.parentWidget()
+                if parent is not None:
+                    QApplication.sendEvent(parent, event)
+                else:
+                    event.ignore()
+                return True
+        elif et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+            if (self._press_target is not None
+                    and _within(self._press_target, obj)):
+                return False   # 同一次按下在向上传播
+            self._press_target = obj
+            self._disarm_focused(obj)
+        else:
+            self._press_target = None
         return False
+
+    def _disarm_focused(self, target):
+        """把仍处于点选态的值控件解除焦点(点选态只保留到下一次别处交互)。"""
+        armed = _owning_value_widget(QApplication.focusWidget())
+        if armed is None or not isinstance(target, QWidget):
+            return
+        if _within(target, armed):
+            return
+        if target.window() is not armed.window():
+            return
+        armed.clearFocus()
+
+
+def _is_value_widget(w):
+    """滚轮能改值的控件:下拉框、数字框(含 QSpinBox/QTimeEdit)、滑杆、旋钮。
+
+    QScrollBar 故意不算:光标压在滚动条上滚滚轮本就是预期的滚动行为。
+    """
+    return isinstance(w, (QComboBox, QAbstractSpinBox, QSlider, QDial))
+
+
+def _within(child, ancestor):
+    """child 的 parentWidget 链能否走到 ancestor(下拉弹层/行编辑等子件都算)。"""
+    w = child
+    while w is not None:
+        if w is ancestor:
+            return True
+        w = w.parentWidget()
+    return False
+
+
+def _owning_value_widget(w):
+    """w 或其父链上最近的值控件(点选数字框后焦点可能落在其内部行编辑上)。
+
+    无则返回 None。
+    """
+    while w is not None:
+        if _is_value_widget(w):
+            return w
+        w = w.parentWidget()
+    return None
 
 
 def install_wheel_guard(app):

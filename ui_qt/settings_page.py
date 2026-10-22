@@ -23,11 +23,11 @@ except Exception:
 from ui_qt.widgets import SegmentedControl, Switch
 
 from PySide6.QtCore import Qt, QTime, Signal, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QFontMetrics
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QScrollArea, QSpinBox, QTimeEdit, QVBoxLayout,
-    QWidget,
+    QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTimeEdit,
+    QVBoxLayout, QWidget,
 )
 
 # 照抄旧版 FONT_FAMILIES
@@ -361,6 +361,33 @@ class SettingsPage(QWidget):
         self._cap_hint.setWordWrap(True)
         sec.layout().addWidget(self._cap_hint)
 
+        # 每个任务单独的时长上限:展开区,动态按当前已配置的任务生成
+        # (配了几个任务就显示几行),值写入各插件 json 的 max_run_min
+        self._task_cap_check = QCheckBox("▸ 展开设置每个任务的时长上限")
+        self._task_cap_check.setFont(theme.font(main.settings, 11, True))
+        self._task_cap_check.setChecked(False)
+        self._task_cap_check.toggled.connect(self._on_task_cap_toggle)
+        sec.layout().addWidget(self._task_cap_check)
+
+        self._task_cap_frame = QWidget()
+        tv = QVBoxLayout(self._task_cap_frame)
+        tv.setContentsMargins(0, 6, 0, 4)
+        tv.setSpacing(8)
+        self._task_cap_hint = QLabel(
+            "0（自动）= 按该游戏历史成功耗时统计设定（约正常耗时 2 倍余量）；"
+            "填正数 = 手动硬上限：该任务从开始到结束超过即判定卡住，自动关闭"
+            "游戏与助手并继续下一个任务。单任务上限不能超过上面的单轮总时长，"
+            "改小总时长后各行会自动跟着收紧。")
+        self._task_cap_hint.setFont(theme.font(main.settings, 9))
+        self._task_cap_hint.setWordWrap(True)
+        tv.addWidget(self._task_cap_hint)
+        self._task_cap_rows_v = QVBoxLayout()
+        self._task_cap_rows_v.setSpacing(8)   # 行距与其他设置行一致,不再挤成一团
+        tv.addLayout(self._task_cap_rows_v)
+        sec.layout().addWidget(self._task_cap_frame)
+        self._task_cap_frame.setVisible(False)
+        self._task_cap_rows = []   # [(plugin dict, QSpinBox)]
+
         # ---- 08 邮件通知 ----
         sec = self._section(root, "notify", "08", "邮件通知",
                             "任务队列跑完后，自动把「每日奖励完成情况汇总」发到你的"
@@ -610,6 +637,8 @@ class SettingsPage(QWidget):
         self._cap_hint.setText(run_stats.describe_estimate(
             run_stats.estimate_stats(glue.LOG_DIR)))
         self._cap_hint.setStyleSheet("color:%s;" % t["sub"])
+        # 每任务时长行按当前任务列表重建(动态:配几个任务就几行)
+        self._rebuild_task_cap_rows()
 
         # 通用:单实例
         self._single_instance_switch.blockSignals(True)
@@ -756,6 +785,7 @@ class SettingsPage(QWidget):
             return
         self.main.settings[run_stats.QUEUE_TIMEOUT_KEY] = int(value)
         self.main.save_settings_soon()
+        self._apply_task_cap_limits()   # 单任务上限不能超过新的总时长
 
     def _on_cap_reset(self):
         """重置为日志统计的正常完整运行平均耗时(无数据回退默认)。"""
@@ -764,6 +794,114 @@ class SettingsPage(QWidget):
             value = run_stats.FALLBACK_TIMEOUT_MIN
         # setValue 触发 valueChanged → _on_cap_changed 写回设置
         self._cap_spin.setValue(run_stats.normalize_timeout_min(value))
+
+    # ---- 每个任务的时长上限(展开区,动态按当前任务数生成) ----
+    def _task_cap_limit(self):
+        """单任务时长行的取值上限:不超过单轮总时长;总时长 0(不限制)时
+        用全局上限,保证永远填不出比整轮还大的单任务上限。"""
+        cap = int(self._cap_spin.value())
+        return cap if cap > 0 else run_stats.MAX_TIMEOUT_MIN
+
+    def _rebuild_task_cap_rows(self):
+        """按当前已配置的任务重建单任务时长行(任务增删/改名后自动跟进)。
+
+        只列任务、不管启用开关:关着的任务也可能要预留时长。值直接读写
+        各插件 json 的 max_run_min,与运行时(runner_core._task_budget 的
+        manual 分支)同一存储。
+        """
+        for _p, spin in getattr(self, "_task_cap_rows", []):
+            try:
+                spin.valueChanged.disconnect()
+            except TypeError:
+                pass
+        while self._task_cap_rows_v.count():
+            item = self._task_cap_rows_v.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                # 行是容器 QWidget(见下):整个删掉,旧控件不再残留绘制
+                w.hide()
+                w.deleteLater()
+        self._task_cap_rows = []
+        limit = self._task_cap_limit()
+        # 列宽按当前字体度量自适应(用户可把界面字体调大到 12pt+,定宽
+        # 320/110 会在大字体下把最长任务名和「xx 分钟」后缀裁掉):
+        # 任务名列取最宽任务名的实际宽度(封顶防溢出),超宽行用省略号+
+        # 悬停提示;调节框宽度按「888 分钟」这类最宽内容计算
+        name_font = theme.font(self.main.settings, 10)
+        nfm = QFontMetrics(name_font)
+        names = [p.get("name", p.get("id", "未知")) for p in self.main.plugins]
+        name_col = min(max((nfm.horizontalAdvance(n) for n in names), default=0) + 12,
+                       480)
+        spin_font = theme.font(self.main.settings, 10)
+        sfm = QFontMetrics(spin_font)
+        spin_w = max(sfm.horizontalAdvance("自动"),
+                     sfm.horizontalAdvance("888 分钟")) + 48   # 箭头按钮+边距
+        for p in self.main.plugins:
+            # 行用容器 QWidget 而不是裸 QHBoxLayout:布局项 takeAt 后
+            # item.widget() 是 None,旧行控件不会被删、滞留原位反复叠影
+            # (2026-10-18 实测重影 bug);容器能随 deleteLater 整体销毁
+            host = QWidget()
+            row = QHBoxLayout(host)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(8)
+            full_name = p.get("name", p.get("id", "未知"))
+            name = QLabel(nfm.elidedText(full_name, Qt.TextElideMode.ElideRight,
+                                         name_col - 4)
+                          if nfm.horizontalAdvance(full_name) > name_col else full_name)
+            name.setFont(name_font)
+            name.setFixedWidth(name_col)
+            if name.text() != full_name:
+                name.setToolTip(full_name)   # 省略号行悬停看全名
+            spin = QSpinBox()
+            spin.setRange(0, limit)
+            spin.setSuffix(" 分钟")
+            spin.setSpecialValueText("自动")
+            spin.setMinimumWidth(spin_w)
+            spin.setFont(spin_font)
+            try:
+                cur = int(float(p.get("max_run_min", 0) or 0))
+            except (TypeError, ValueError):
+                cur = 0
+            spin.blockSignals(True)
+            spin.setValue(max(0, min(limit, cur)))
+            spin.blockSignals(False)
+            spin.valueChanged.connect(lambda _v, pp=p: self._on_task_cap_changed(pp))
+            row.addWidget(name)
+            row.addWidget(spin)
+            row.addStretch(1)
+            self._task_cap_rows_v.addWidget(host)
+            self._task_cap_rows.append((p, spin))
+
+    def _apply_task_cap_limits(self):
+        """单轮总时长变化后,各任务行的上限跟着变(QSpinBox 自动夹住当前值)。"""
+        limit = self._task_cap_limit()
+        for _p, spin in getattr(self, "_task_cap_rows", []):
+            spin.setMaximum(limit)
+
+    def _on_task_cap_toggle(self, checked):
+        self._task_cap_check.setText("▾ 收起每个任务的时长上限" if checked
+                                     else "▸ 展开设置每个任务的时长上限")
+        self._task_cap_frame.setVisible(checked)
+        if checked:
+            self._rebuild_task_cap_rows()   # 展开时按最新任务列表重建
+
+    def _on_task_cap_changed(self, plugin):
+        """某个任务的时长被修改:写回该插件 json(0=自动,清除手动值)。"""
+        if self._loading:
+            return
+        row = next(((p, s) for p, s in self._task_cap_rows if p is plugin), None)
+        if row is None:
+            return
+        _p, spin = row
+        value = int(spin.value())
+        if value > 0:
+            plugin["max_run_min"] = value
+        else:
+            plugin.pop("max_run_min", None)   # 0=自动:清除手动值,改用统计预算
+        try:
+            glue.save_plugin(plugin)
+        except Exception:
+            pass
 
     # ---- 邮件通知 ----
     def _notify_writeback(self):

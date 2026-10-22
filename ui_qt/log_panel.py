@@ -351,13 +351,21 @@ class LogPanel(QWidget):
     # ================= 历史 / 查看器 =================
     @staticmethod
     def _read_log_text(path) -> str:
-        """读日志文本：utf-8-sig 失败回退 gbk（OSError 由调用方处理）。"""
+        """读日志文本：utf-8-sig 失败回退 gbk；仍失败返回空串，永不向上抛。
+
+        此前 gbk 回退自身再抛的异常只有 OSError 会被历史对话框兜住，
+        其它在打包版里被 PySide6 吞掉（stderr 丢失），界面只剩一个空列表。
+        """
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 return f.read()
         except (UnicodeDecodeError, OSError):
+            pass
+        try:
             with open(path, "r", encoding="gbk", errors="replace") as f:
                 return f.read()
+        except Exception:
+            return ""
 
     @staticmethod
     def _cap_view_lines(text, limit=20000):
@@ -427,22 +435,36 @@ class LogPanel(QWidget):
             if row < 0 or row >= len(days):
                 return
             path = os.path.join(glue.LOG_DIR, days[row])
+            # except Exception 而非只 OSError：打包版里槽内异常会被 PySide6
+            # 静默吞掉，若在这里漏出去，右侧只剩一个空列表、毫无线索
             try:
                 state["records"] = log_saver.split_run_records(
                     self._read_log_text(path))
-            except OSError as e:
-                QMessageBox.critical(dlg, "读取失败", str(e))
-                return
-            if not state["records"]:
-                rec_list.addItem("（当天没有运行记录）")
-                return
-            for title, _text in state["records"]:
-                rec_list.addItem(title)
+                items = [title for title, _text in state["records"]]
+                if not items:
+                    items = ["（当天没有运行记录）"]
+            except Exception as e:
+                state["records"] = []
+                items = ["（读取失败：%s: %s）" % (type(e).__name__, e)]
+                try:
+                    QMessageBox.critical(
+                        dlg, "读取失败",
+                        "读取 %s 失败：\n%s: %s" % (days[row], type(e).__name__, e))
+                except Exception:
+                    pass
+            for it in items:
+                rec_list.addItem(it)
 
         def view_selected():
             row = rec_list.currentRow()
-            if state["day_row"] < 0 or not (0 <= row < len(state["records"])):
-                QMessageBox.information(dlg, "历史日志", "请先选择一条运行记录。")
+            if state["day_row"] < 0:
+                QMessageBox.information(dlg, "历史日志", "请先选择一个日期。")
+                return
+            if not (0 <= row < len(state["records"])):
+                QMessageBox.information(
+                    dlg, "历史日志",
+                    "请先选择一条运行记录。" if state["records"]
+                    else "这一天没有可查看的运行记录（读取失败或当天没有运行）。")
                 return
             title, text = state["records"][row]
             self._show_log_viewer("%s · %s" % (days[state["day_row"]], title),
@@ -456,8 +478,10 @@ class LogPanel(QWidget):
             path = os.path.join(glue.LOG_DIR, days[row])
             try:
                 text = self._read_log_text(path)
-            except OSError as e:
-                QMessageBox.critical(dlg, "读取失败", str(e))
+            except Exception as e:
+                QMessageBox.critical(
+                    dlg, "读取失败", "读取 %s 失败：\n%s: %s"
+                    % (days[row], type(e).__name__, e))
                 return
             self._show_log_viewer(days[row], self._cap_view_lines(text))
 

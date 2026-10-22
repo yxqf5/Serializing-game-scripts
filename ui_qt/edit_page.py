@@ -230,6 +230,8 @@ class EditPage(QWidget):
         self.e_timeout.setFixedWidth(110)
         self.e_timeout.setFont(theme.font(s, 11))
         av.addWidget(self.e_timeout, 0, Qt.AlignLeft)
+        # 单任务时长上限不在这里设置:统一在 设置页「单轮运行时长上限」
+        # 的展开区按任务列表集中配置(写各插件 json 的 max_run_min)
 
         # 高级:备注
         self._adv_label(av, "备注")

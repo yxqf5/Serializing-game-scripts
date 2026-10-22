@@ -53,7 +53,9 @@ TASK_UNKNOWN = "unknown"
 
 # 单个任务的等待上限（分钟）：脚本失败后常驻不退（如 MaaEnd 冷启动没找到
 # 游戏窗口，启动失败只报错不退出）时，没有上限整个串行队列会被无限拖住
-# （2026-09-16 实测挂了 3 小时）。按任务配置 max_run_min 覆盖。
+# （2026-09-16 实测挂了 3 小时）。按任务配置 max_run_min 覆盖；
+# 也可由调用方按日志统计传入 task_budgets（run_stats.resolve_task_budgets，
+# 「该游戏正常耗时的若干倍」级别的动态上限）动态收紧。
 DEFAULT_MAX_RUN_MIN = 120
 
 # 日志出现完成证据后，脚本日志再静默该分钟数即视为「跑完没收尾」（脚本
@@ -219,6 +221,16 @@ def now_str():
     return datetime.datetime.now().strftime("%H:%M:%S")
 
 
+def _fmt_min(minutes):
+    """分钟数（浮点）→ 日志展示文本（「约 15 分钟」/「约 1 小时 14 分钟」）。"""
+    m = int(round(float(minutes or 0)))
+    if m >= 60 and m % 60:
+        return "%d 小时 %d 分钟" % (m // 60, m % 60)
+    if m >= 60:
+        return "%d 小时" % (m // 60)
+    return "%d 分钟" % m
+
+
 def _tasklist_running(image_name):
     """判断给定进程名是否在运行（Windows tasklist，无黑窗口）。"""
     try:
@@ -294,7 +306,7 @@ def build_pre_cmd(pre, pre_args, method="explorer"):
 
 class Runner:
     def __init__(self, log_func, stop_event=None, event_func=None, settle_sec=1.0,
-                 daily_state_file=None, queue_timeout_min=0):
+                 daily_state_file=None, queue_timeout_min=0, task_budgets=None):
         self.log = log_func
         self.stop_event = stop_event
         self.event_func = event_func
@@ -308,6 +320,12 @@ class Runner:
             self._queue_timeout_min = max(0.0, float(queue_timeout_min or 0))
         except (TypeError, ValueError):
             self._queue_timeout_min = 0.0
+        # 各游戏的单任务超时预算（分钟）：{游戏名: {"min", "avg", "n"}}，
+        # 由调用方按日志统计给出（run_stats.resolve_task_budgets）。
+        # 任务超过预算仍未结束 = 该游戏本次卡住（异常），立即收尾（关游戏
+        # 与助手）继续下一个任务，而不是拖到整轮总上限。插件显式配置
+        # max_run_min 的任务不套用预算（用户手工指定优先）。
+        self._task_budgets = dict(task_budgets) if task_budgets else {}
         self._queue_deadline = None   # run_all 每次开始时重算
         self._log_accepts_level = _func_accepts_kwarg(log_func, "level")
         self._last_task_status = None
@@ -341,6 +359,34 @@ class Runner:
 
     def _queue_cap_text(self):
         return "%d 分钟" % int(round(self._queue_timeout_min))
+
+    def _task_budget(self, p):
+        """任务的单任务超时预算 → (分钟数或 None, 来源)。
+
+        来源："manual"（插件显式配置 max_run_min，整任务硬上限，优先）/ 
+        "stats"（调用方按日志统计传入的 task_budgets）/ None（无预算，
+        维持旧的宽松兜底 DEFAULT_MAX_RUN_MIN）。两种预算到点都按
+        「卡住」收尾：关游戏+助手、报未完成、继续下一个任务。
+        """
+        try:
+            explicit = float(p.get("max_run_min", 0) or 0)
+        except (TypeError, ValueError):
+            explicit = 0.0
+        if explicit > 0:
+            return explicit, "manual"
+        info = self._task_budgets.get(p.get("name", p.get("id", "未知")))
+        if not info:
+            return None, None
+        try:
+            budget = float(info.get("min", 0) or 0)
+        except (TypeError, ValueError):
+            return None, None
+        return (budget, "stats") if budget > 0 else (None, None)
+
+    def _task_timeout_expired(self):
+        """当前任务是否已超它的单任务预算（未设预算恒为 False）。"""
+        deadline = getattr(self._tls, "task_deadline", None)
+        return deadline is not None and time.time() >= deadline
 
     def _log(self, msg, level=LEVEL_INFO):
         """输出日志；兼容只接受 msg 的旧回调。并行任务线程自动带名字前缀。"""
@@ -398,6 +444,17 @@ class Runner:
         if self._queue_deadline is not None:
             self._tlog("本次运行总时长上限：%s，到点自动结束并关闭仍在运行的游戏/脚本。"
                        % self._queue_cap_text())
+        budget_parts = []
+        for p in plugins:
+            budget, src = self._task_budget(p)
+            if budget:
+                budget_parts.append("%s %d 分钟(%s)" % (
+                    p.get("name", p.get("id", "未知")),
+                    int(round(budget)), "手动" if src == "manual" else "统计"))
+        if budget_parts:
+            self._tlog("[预算] 单任务超时上限：%s。"
+                       "单个游戏卡住会按各自上限提前收尾，不再拖到整轮总上限。"
+                       % "；".join(budget_parts))
         self._log("")
 
         summary_rows = []
@@ -540,6 +597,26 @@ class Runner:
                 out["reward_text"] = getattr(self._tls, "reward_text", None)
 
     def _run_one_body(self, idx, total, p, name, event_base):
+        # 单任务预算死线：与本任务块的历史统计口径一致（从前置启动/启动
+        # 脚本起，到任务结论止的整块耗时），每个任务开始时重置。
+        # 手动 max_run_min 与统计预算同待遇：到点都按「卡住」收尾
+        self._tls.task_deadline = None
+        self._tls.task_budget_min = None
+        budget, src = self._task_budget(p)
+        if budget:
+            self._tls.task_deadline = time.time() + budget * 60
+            self._tls.task_budget_min = budget
+            info = self._task_budgets.get(name) or {}
+            if src == "manual":
+                self._tlog("[预算] 本任务上限 %d 分钟（手动设定），"
+                           "超时判定为卡住并自动收尾。"
+                           % int(round(budget)))
+            elif info.get("n"):
+                self._tlog("[预算] 该游戏近 %d 次成功平均约 %s，本次任务上限 %d 分钟，"
+                           "超时判定为卡住并自动收尾。" % (
+                               info["n"], _fmt_min(info.get("avg")),
+                               int(round(budget))))
+
         self._stage("checking", "正在检查配置", **event_base)
 
         skip = plugin_skip_reason(p)
@@ -601,8 +678,8 @@ class Runner:
                 if _tasklist_running(gp):
                     _kill(gp, self._tlog, label="游戏")
             if not stopped:
-                if wait_result in ("timeout", "queue_timeout", "failed") and \
-                        task_status == TASK_UNKNOWN:
+                if wait_result in ("timeout", "task_timeout", "queue_timeout",
+                                   "failed") and task_status == TASK_UNKNOWN:
                     # 强制收尾时日志给不出结论：宁可报未完成，也不假装完成
                     task_status = TASK_INCOMPLETE
                 self._log_task_final(name, task_status, log_configured)
@@ -617,7 +694,11 @@ class Runner:
         appeared = self._wait_until_any_appear(game_procs, timeout_min, on_tick=tick)
         stopped = self._stopped()
         wait_result = "gone"
-        if not stopped and self._queue_timeout_expired():
+        if not stopped and self._task_timeout_expired():
+            # 等游戏启动期间就超了该游戏的单任务预算（启动器卡死等）：
+            # 按卡住收尾，不进入运行等待
+            wait_result = "task_timeout"
+        elif not stopped and self._queue_timeout_expired():
             # 等游戏启动期间整轮总时长到点：不再等，也不再拉起后续任务
             self._tlog("[超时] 本次运行总时长已达上限（%s），结束当前任务。"
                        % self._queue_cap_text(), level=LEVEL_WARN)
@@ -646,11 +727,15 @@ class Runner:
                 for gp in game_procs:
                     if _tasklist_running(gp):
                         _kill(gp, self._tlog, label="游戏")
-            elif wait_result in ("timeout", "queue_timeout", "failed") and not stopped:
+            elif wait_result in ("timeout", "task_timeout", "queue_timeout",
+                                 "failed") and not stopped:
                 if wait_result == "failed":
                     reason = "脚本日志已报告任务失败"
                 elif wait_result == "queue_timeout":
                     reason = "本次运行总时长已达上限（%s）" % self._queue_cap_text()
+                elif wait_result == "task_timeout":
+                    reason = "本任务耗时已超过该游戏正常上限（单任务上限 %d 分钟）" \
+                             % int(round(self._tls.task_budget_min or 0))
                 else:
                     reason = "等待游戏关闭超过 %d 分钟" % self._max_run_min(p)
                 self._tlog("[警告] %s，强制收尾并关闭游戏，继续后续任务。"
@@ -658,10 +743,19 @@ class Runner:
                 for gp in game_procs:
                     if _tasklist_running(gp):
                         _kill(gp, self._tlog, label="游戏")
+        if not stopped and wait_result == "task_timeout" and not appeared:
+            # 启动等待阶段就超预算：游戏可能刚拉起或启动器卡死，统一清掉
+            self._tlog("[警告] 等待游戏启动已超过该游戏正常上限（单任务上限 %d 分钟），"
+                       "判定为卡住，强制收尾并继续下一个任务。"
+                       % int(round(self._tls.task_budget_min or 0)), level=LEVEL_WARN)
+            for gp in game_procs:
+                if _tasklist_running(gp):
+                    _kill(gp, self._tlog, label="游戏")
         task_status = self._report_task_result(p, watcher)
         task_status = task_status or TASK_UNKNOWN
         if not stopped and task_status == TASK_UNKNOWN and (
-                not appeared or wait_result in ("timeout", "queue_timeout", "failed")):
+                not appeared or wait_result in ("timeout", "task_timeout",
+                                                "queue_timeout", "failed")):
             # 游戏从未出现/强制收尾且日志无法给结论：宁可报未完成，也不假装完成
             task_status = TASK_INCOMPLETE
         # 收尾：关闭助手进程
@@ -706,7 +800,8 @@ class Runner:
     def _sleep_interruptible(self, seconds):
         deadline = time.time() + seconds
         while time.time() < deadline:
-            if self._stopped() or self._queue_timeout_expired():
+            if (self._stopped() or self._queue_timeout_expired()
+                    or self._task_timeout_expired()):
                 return
             time.sleep(min(1.0, max(0.0, deadline - time.time())))
 
@@ -955,7 +1050,8 @@ class Runner:
         完成且长时间无新日志时，把助手和游戏都收掉，后续任务才能正常
         串行，而不是被常驻脚本拖到天亮。
         """
-        if stopped or wait_result not in ("timeout", "queue_timeout", "failed",
+        if stopped or wait_result not in ("timeout", "task_timeout",
+                                          "queue_timeout", "failed",
                                           "done", "idle_done"):
             return
         if wait_result == "failed":
@@ -970,6 +1066,11 @@ class Runner:
         elif wait_result == "queue_timeout":
             self._tlog("[警告] 本次运行总时长已达上限（%s），强制收尾当前任务。"
                        % self._queue_cap_text(), level=LEVEL_WARN)
+        elif wait_result == "task_timeout":
+            self._tlog("[警告] 本任务耗时已超过该游戏正常上限（单任务上限 %d 分钟），"
+                       "判定为卡住，强制收尾并继续下一个任务。"
+                       % int(round(getattr(self._tls, "task_budget_min", 0) or 0)),
+                       level=LEVEL_WARN)
         else:
             self._tlog("[警告] 等待超过 %d 分钟仍未结束，疑似脚本异常后常驻"
                        "不退，强制收尾。" % self._max_run_min(p), level=LEVEL_WARN)
@@ -987,7 +1088,8 @@ class Runner:
             return False
         deadline = time.time() + timeout_min * 60
         while time.time() < deadline:
-            if self._stopped() or self._queue_timeout_expired():
+            if (self._stopped() or self._queue_timeout_expired()
+                    or self._task_timeout_expired()):
                 return False
             if on_tick:
                 on_tick()
@@ -1002,7 +1104,9 @@ class Runner:
                              finish_on_done=False, idle_close_min=None):
         """等待进程全部消失，返回等待结局：
         "gone"（正常退出）/ "stopped"（用户停止）/ "timeout"（超过
-        timeout_min 分钟）/ "queue_timeout"（整轮运行总时长到上限）/
+        timeout_min 分钟）/ "task_timeout"（超过该游戏的单任务预算：
+        本次卡住，按异常收尾继续下一个任务，而不是拖到整轮总上限）/
+        "queue_timeout"（整轮运行总时长到上限）/
         "done"（日志出现完成证据且 finish_on_done 开启，脚本常驻不退）/
         "idle_done"（日志有完成证据且已 idle_close_min 分钟无新输出：
         脚本跑完没收尾——不关游戏/不退自身，等它纯浪费整轮预算）/
@@ -1030,6 +1134,8 @@ class Runner:
                     and watcher.has_done_evidence()
                     and watcher.idle_seconds() >= idle_close_min * 60):
                 return "idle_done"
+            if self._task_timeout_expired():
+                return "task_timeout"
             if self._queue_timeout_expired():
                 return "queue_timeout"
             if (abort_on_pending and watcher is not None
