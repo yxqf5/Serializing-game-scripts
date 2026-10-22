@@ -9,12 +9,64 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if BASE not in sys.path:
     sys.path.insert(0, BASE)
 
+from ui_qt import core_glue
 from ui_qt.core_glue import refresh_pattern_fields
+
+
+class TestAtomicJsonWrites(unittest.TestCase):
+    """settings/插件 json 原子写:写一半崩溃不留半截文件(旧内容保得住)。"""
+
+    def test_save_settings_roundtrip_and_no_tmp_left(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            with unittest.mock.patch.object(core_glue, "SETTINGS_FILE", path):
+                core_glue.save_settings({"theme": "paper", "n": 1})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"theme": "paper", "n": 1})
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+
+    def test_crashed_write_keeps_previous_content(self):
+        """写临时文件中途失败:目标文件保持旧内容,不留 .tmp 残留。"""
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "settings.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"old": True}, f)
+            real_dump = core_glue.json.dump
+
+            def half_dump(obj, fh, **kw):
+                fh.write('{"half": ')
+                raise RuntimeError("disk full")
+
+            with unittest.mock.patch.object(core_glue, "SETTINGS_FILE", path), \
+                    unittest.mock.patch.object(core_glue.json, "dump", half_dump):
+                core_glue.save_settings({"new": 1})
+            self.assertIs(core_glue.json.dump, real_dump)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"old": True},
+                                 "崩溃后旧设置必须完好")
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
+
+    def test_crashed_plugin_write_keeps_previous_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "1_game.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"name": "旧配置"}, f)
+
+            def half_dump(obj, fh, **kw):
+                fh.write('{"half')
+                raise RuntimeError("crash")
+
+            with unittest.mock.patch.object(core_glue.json, "dump", half_dump):
+                core_glue.save_plugin({"_file": path, "name": "新配置"})
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"name": "旧配置"})
+            self.assertEqual([n for n in os.listdir(d) if n.endswith(".tmp")], [])
 
 
 class TestRefreshPatternFields(unittest.TestCase):

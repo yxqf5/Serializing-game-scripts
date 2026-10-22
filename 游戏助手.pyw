@@ -125,10 +125,25 @@ def load_settings():
         return {}
 
 
+def _atomic_write_json(path, data):
+    """先写临时文件再原子替换,写一半崩溃不留半截 json(设置/插件防损坏)。"""
+    tmp = "%s.tmp" % path
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def save_settings(d):
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
+        _atomic_write_json(SETTINGS_FILE, d)
     except Exception:
         pass
 
@@ -159,8 +174,7 @@ def load_plugins():
 
 def save_plugin(p):
     data = {k: v for k, v in p.items() if not k.startswith("_")}
-    with open(p["_file"], "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=2)
+    _atomic_write_json(p["_file"], data)
 
 
 class App(tk.Tk):

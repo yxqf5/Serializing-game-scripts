@@ -57,12 +57,32 @@ def load_settings() -> dict:
         return {}
 
 
+def _atomic_write_json(path, data):
+    """先写临时文件再原子替换,写一半崩溃/断电不会留下半截 json。
+
+    直接覆盖写目标文件时进程中途被杀会留下截断的 json:settings.json
+    损坏即全部设置丢失(路径缓存/邮件授权码/定时/窗口几何),插件 json
+    损坏即该游戏配置丢失。os.replace 在同一卷上是原子操作。
+    """
+    tmp = "%s.tmp" % path
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def save_settings(d: dict) -> None:
     try:
-        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(d, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        _atomic_write_json(SETTINGS_FILE, d)
+    except Exception as e:
+        print("保存设置失败:", e)
 
 
 def load_plugins() -> list:
@@ -91,8 +111,7 @@ def load_plugins() -> list:
 def save_plugin(p: dict) -> None:
     data = {k: v for k, v in p.items() if not k.startswith("_")}
     try:
-        with open(p["_file"], "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        _atomic_write_json(p["_file"], data)
     except Exception as e:
         print("保存插件失败:", p.get("name"), e)
 
