@@ -401,8 +401,6 @@ class RunController(QObject):
         self.save_run_log()
         self.state_changed.emit(self._snapshot())
         self.finished.emit()
-        self.state_changed.emit(self._snapshot())
-        self.finished.emit()
 
     # ---- 日志自动保存(移植 _save_run_log) ----
     def save_run_log(self) -> None:

@@ -104,6 +104,19 @@ class TestUiQt(unittest.TestCase):
         self.assertFalse(self.win.controller.running)
         self.assertEqual(self.win.controller.run_state.get("state"), "idle")
 
+    def test_finish_run_emits_signals_once(self):
+        # _finish_run 曾把 state_changed/finished 各发射两次(复制粘贴残留),
+        # 订阅者全部双跑;这里直接调用并计数,保证每轮结束只发一次。
+        from ui_qt.run_controller import RunController
+        ctrl = RunController({})
+        counts = {"state": 0, "finished": 0}
+        ctrl.state_changed.connect(lambda _s: counts.__setitem__("state", counts["state"] + 1))
+        ctrl.finished.connect(lambda: counts.__setitem__("finished", counts["finished"] + 1))
+        ctrl._finish_run()   # _run_started_at 为 None → 跳过保存,只走收尾与信号
+        ctrl._timer.stop()
+        self.assertEqual(counts["state"], 1, "state_changed 应只发射一次")
+        self.assertEqual(counts["finished"], 1, "finished 应只发射一次")
+
     # ---- 定时任务:主窗口调度状态 ----
     def test_schedule_resync_disabled(self):
         self.win.settings["schedule_enabled"] = False
