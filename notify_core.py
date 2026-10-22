@@ -190,7 +190,10 @@ def notify_run_finished(settings, run_tasks, run_result, started_at, log=None):
             log(("📧 邮件通知：%s" if ok else "[警告] 邮件通知发送失败：%s") % msg,
                 level="ok" if ok else "warn")
 
-    threading.Thread(target=worker, daemon=True,
+    # 非守护线程:任务刚结束用户就退出助手时,解释器会等邮件发完再退出
+    # (socket 超时 SMTP_TIMEOUT 封顶,不会挂死);daemon 会被直接杀掉,
+    # 「跑完收到通知就关机」的场景邮件就静默丢了。
+    threading.Thread(target=worker, daemon=False,
                      name="notify-email").start()
     return True
 
@@ -207,7 +210,8 @@ def send_test_email(cfg, log=None):
             log(("📧 %s" if ok else "[警告] 测试邮件发送失败：%s") % msg,
                 level="ok" if ok else "warn")
 
-    threading.Thread(target=worker, daemon=True,
+    # 同 notify_run_finished:非守护,退出助手时等待发送完成(超时封顶)
+    threading.Thread(target=worker, daemon=False,
                      name="notify-test").start()
 
 

@@ -238,6 +238,31 @@ class TestNotifyRunFinished(unittest.TestCase):
         self.assertFalse(nc.notify_run_finished(
             {"notify_enabled": True}, [], "completed", None))
 
+    def test_send_threads_are_not_daemon(self):
+        """发送线程必须非守护:用户在邮件发出前退出助手时,解释器等它发完
+        (socket 超时封顶)而不是直接杀掉——否则收工即关机的邮件会静默丢失。"""
+        created = []
+        orig_thread = nc.threading.Thread
+
+        def spy(*args, **kw):
+            created.append(kw)
+            return orig_thread(*args, **kw)
+
+        nc.threading.Thread = spy
+        try:
+            cfg = nc.notify_config(
+                {"notify_enabled": True, "notify_username": "a@qq.com",
+                 "notify_auth_code": "x"})
+            nc.notify_run_finished(cfg, [("原神", "completed")],
+                                   "completed", None, log=None)
+            nc.send_test_email(cfg, log=None)
+        finally:
+            nc.threading.Thread = orig_thread
+        self.assertEqual(len(created), 2)
+        for kw in created:
+            self.assertFalse(kw.get("daemon", False),
+                             "邮件发送线程不应是 daemon")
+
 
 if __name__ == "__main__":
     unittest.main()
