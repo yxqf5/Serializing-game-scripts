@@ -170,6 +170,36 @@ class TestRunnerParallel(unittest.TestCase):
         self.assertTrue(any("开始串行执行，共 2 个游戏。" in m for m in texts))
         self.assertFalse(any("[并行]" in m for m in texts))
 
+    def test_serial_task_exception_does_not_abort_queue(self):
+        """串行任务内部异常只记失败,队列继续跑后面的游戏(与并行同待遇)。
+
+        旧版串行循环没有 try/except,一个任务抛异常会中止整轮:
+        剩余游戏全部不跑、无汇总、queue_finished 事件缺失。
+        """
+        logs, events = [], []
+        runner = _make_runner(logs, events=events)
+        real_run_one = rc.Runner._run_one
+
+        def boom(self, idx, total, p, parallel=False, out=None):
+            if p.get("name") == "坏任务":
+                raise RuntimeError("插件数据畸形")
+            return real_run_one(self, idx, total, p, parallel=parallel, out=out)
+
+        with patch.object(rc.subprocess, "Popen"), \
+                patch.object(rc.Runner, "_run_one", boom):
+            runner.run_all([self._plugin("坏任务"), self._plugin("好任务")])
+        finished = [e for e in events if e["type"] == "task_finished"]
+        self.assertEqual([e["name"] for e in finished], ["坏任务", "好任务"],
+                         "两个任务都应有结论事件")
+        self.assertEqual(finished[0]["result"], "failed")
+        self.assertEqual(finished[1]["result"], "completed")
+        self.assertEqual(events[-1]["type"], "queue_finished")
+        self.assertEqual(events[-1]["result"], "completed")
+        texts = [m for m, _ in logs]
+        self.assertTrue(any("坏任务 发生错误：插件数据畸形" in m for m in texts))
+        self.assertTrue(any("每日奖励完成情况汇总" in m for m in texts),
+                        "异常后仍应输出每日汇总")
+
 
 class TestDailyStateThreadSafety(unittest.TestCase):
     def test_concurrent_mark_done_keeps_file_valid(self):

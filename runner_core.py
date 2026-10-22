@@ -487,7 +487,13 @@ class Runner:
             name = p.get("name", p.get("id", "未知"))
             self._emit("task_started", index=idx, total=total_serial, name=name)
             out = {}
-            result = self._run_one(idx, total_serial, p, out=out)
+            try:
+                result = self._run_one(idx, total_serial, p, out=out)
+            except Exception as e:
+                # 与并行任务同待遇:单个任务内部异常(如插件数据畸形)只记失败,
+                # 队列继续跑后面的游戏,而不是中止整轮、跳过剩余任务且无汇总
+                self._tlog("[失败] %s 发生错误：%s" % (name, e), level=LEVEL_ERROR)
+                result = "failed"
             task_status = out.get("task_status") or TASK_UNKNOWN
             if result in ("failed", "skipped"):
                 task_status = TASK_INCOMPLETE
