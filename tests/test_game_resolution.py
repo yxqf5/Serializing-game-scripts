@@ -32,7 +32,8 @@ class TestSyncRestore(unittest.TestCase):
             self.reg.writes.append((w, h)) or self.reg.set(w, h) or True)
         self._state = {}
         game_resolution._read_state = lambda: self._state.get("v")
-        game_resolution._write_state = lambda w, h: self._state.update(v=(w, h))
+        game_resolution._write_state = lambda original, target: \
+            self._state.update(v=(tuple(original), tuple(target)))
         game_resolution._clear_state = lambda: self._state.clear()
 
     def tearDown(self):
@@ -45,12 +46,12 @@ class TestSyncRestore(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(original, (2560, 1600))
         self.assertEqual(self.reg.values["H"], 1440)
-        self.assertEqual(self._state["v"], (2560, 1600))
+        self.assertEqual(self._state["v"], ((2560, 1600), (2560, 1440)))
         self.assertIn("暂改为", msg)
 
     def test_sync_noop_when_already_target(self):
         self.reg.set(2560, 1440)
-        self._state["v"] = (3000, 2000)   # 残留记录应被清掉
+        self._state.clear()   # 无残留记录:已在目标值,纯 no-op
         changed, original, msg = game_resolution.sync(2560, 1440)
         self.assertFalse(changed)
         self.assertIsNone(original)
@@ -88,6 +89,70 @@ class TestSyncRestore(unittest.TestCase):
         self.assertFalse(done)
         self.assertEqual(self.reg.values["H"], 1080)   # 不覆盖游戏写的
         self.assertEqual(self._state, {})
+
+
+class TestRestorePending(unittest.TestCase):
+    """崩溃兜底:进程被强杀/断电后,启动时按状态记录恢复注册表。"""
+
+    def setUp(self):
+        self.reg = _FakeReg()
+        self._orig = (game_resolution._read_wh, game_resolution._write_wh,
+                      game_resolution._read_state, game_resolution._write_state,
+                      game_resolution._clear_state)
+        game_resolution._read_wh = lambda: (
+            r"Software\miHoYo\原神", self.reg.values["W"], self.reg.values["H"])
+        game_resolution._write_wh = lambda path, w, h: (
+            self.reg.writes.append((w, h)) or self.reg.set(w, h) or True)
+        self._state = {}
+        game_resolution._read_state = lambda: self._state.get("v")
+        game_resolution._write_state = lambda original, target: \
+            self._state.update(v=(tuple(original), tuple(target)))
+        game_resolution._clear_state = lambda: self._state.clear()
+
+    def tearDown(self):
+        (game_resolution._read_wh, game_resolution._write_wh,
+         game_resolution._read_state, game_resolution._write_state,
+         game_resolution._clear_state) = self._orig
+
+    def test_no_pending_state_is_noop(self):
+        self.assertEqual(game_resolution.restore_pending(), (False, ""))
+
+    def test_pending_state_restores_original(self):
+        # 上次 sync 把 2560x1600 改成 2560x1440 后崩溃:注册表停在 1440
+        self.reg.set(2560, 1440)
+        self._state["v"] = ((2560, 1600), (2560, 1440))
+        done, msg = game_resolution.restore_pending()
+        self.assertTrue(done)
+        self.assertEqual((self.reg.values["W"], self.reg.values["H"]), (2560, 1600))
+        self.assertEqual(self._state, {})
+        self.assertIn("未正常收尾", msg)
+
+    def test_pending_state_respects_user_change(self):
+        # 崩溃后用户在游戏里自行改成了别的值:尊重现状,只清记录
+        self.reg.set(1920, 1080)
+        self._state["v"] = ((2560, 1600), (2560, 1440))
+        done, msg = game_resolution.restore_pending()
+        self.assertFalse(done)
+        self.assertEqual((self.reg.values["W"], self.reg.values["H"]), (1920, 1080))
+        self.assertEqual(self._state, {})
+
+    def test_legacy_state_without_target_restores_unconditionally(self):
+        # 旧格式记录没有目标值:直接还原(与 display_ctrl 恢复语义一致)
+        self.reg.set(2560, 1440)
+        self._state["v"] = ((2560, 1600), None)
+        done, _msg = game_resolution.restore_pending()
+        self.assertTrue(done)
+        self.assertEqual((self.reg.values["W"], self.reg.values["H"]), (2560, 1600))
+
+    def test_sync_with_pending_restores_before_recording_original(self):
+        """关键回归:崩溃残留未清时再开跑,原分辨率不被运行分辨率覆盖。"""
+        self.reg.set(2560, 1440)                       # 崩溃后停在运行分辨率
+        self._state["v"] = ((2560, 1600), (2560, 1440))  # 上次的原始值+目标值
+        changed, original, _msg = game_resolution.sync(2560, 1440)
+        self.assertTrue(changed)
+        self.assertEqual(original, (2560, 1600),
+                         "原始值必须是用户的 2560x1600,不是残留的 2560x1440")
+        self.assertEqual(self._state["v"], ((2560, 1600), (2560, 1440)))
 
 
 if __name__ == "__main__":

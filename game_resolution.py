@@ -14,6 +14,10 @@
     ... 任务运行 ...
     game_resolution.restore_original(original, synced_wh=(2560, 1440))
 
+崩溃兜底:主程序启动时调用 restore_pending()——上次进程被强杀/断电没走
+收尾还原时,把注册表恢复为记录的原值(状态文件里同时记录了原始值与
+当时写入的目标值,用户已自行改过则尊重现状只清记录)。
+
 - sync:把注册表宽高暂改为运行分辨率,原值记入状态文件;
 - restore_original:结束后还原原值(手动玩仍可用原生分辨率);
   若游戏退出时已自行写入别的值,则尊重游戏、不再还原。
@@ -76,18 +80,28 @@ def _write_wh(path, w, h):
 
 
 def _read_state():
+    """→ (原始(w,h), 同步写入的目标(w,h)或None);无记录/损坏返回 None。
+
+    旧格式状态文件没有目标值(tw/th),按 target=None 读入:恢复时不再
+    校验当前值,直接还原(与 display_ctrl 的恢复语义一致)。
+    """
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return (int(d["w"]), int(d["h"]))
+        orig = (int(d["w"]), int(d["h"]))
+        target = None
+        if d.get("tw") is not None and d.get("th") is not None:
+            target = (int(d["tw"]), int(d["th"]))
+        return (orig, target)
     except Exception:
         return None
 
 
-def _write_state(w, h):
+def _write_state(original, target):
     try:
         with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"w": int(w), "h": int(h)}, f)
+            json.dump({"w": int(original[0]), "h": int(original[1]),
+                       "tw": int(target[0]), "th": int(target[1])}, f)
     except Exception:
         pass
 
@@ -105,12 +119,15 @@ def sync(w, h, game_running=False):
 
     返回 (是否改动, 原始(w,h)或None, 说明文本)。
     游戏正在运行 / 找不到配置 / 已是目标值 时不动(已一致时顺带清掉
-    上次可能残留的还原记录)。
+    上次可能残留的还原记录)。存在上次崩溃遗留的未还原记录时,先还原
+    再读「当前值」——否则运行分辨率会被错记成原始值,原分辨率从此丢失。
     """
     if winreg is None or os.name != "nt":
         return (False, None, "")
     if game_running:
         return (False, None, "原神正在运行，跳过游戏分辨率同步")
+    if _read_state():
+        restore_pending()
     found = _read_wh()
     if not found:
         return (False, None, "")
@@ -120,10 +137,36 @@ def sync(w, h, game_running=False):
         return (False, None, "")
     if not _write_wh(path, w, h):
         return (False, None, "")
-    _write_state(cw, ch)
+    _write_state((cw, ch), (int(w), int(h)))
     return (True, (cw, ch),
             "已把原神分辨率从 %dx%d 暂改为 %dx%d（结束后自动还原），"
             "避免游戏启动时把桌面顶回非 16:9" % (cw, ch, w, h))
+
+
+def restore_pending():
+    """存在未还原的 sync 记录时,把注册表恢复为记录的原值(崩溃兜底)。
+
+    由主程序启动时调用(模式同 display_ctrl.restore_if_needed):进程被
+    强杀/断电后收尾还原没执行,注册表会一直停在运行分辨率。记录里同时
+    存有当时写入的目标值:注册表当前值已不等于它(用户手动改过/游戏自己
+    写过)时尊重现状、只清记录。返回 (是否恢复, 说明)。
+    """
+    state = _read_state()
+    if not state:
+        return (False, "")
+    original, target = state
+    found = _read_wh()
+    if not found:
+        _clear_state()
+        return (False, "")
+    path, cw, ch = found
+    if target and (cw, ch) != (int(target[0]), int(target[1])):
+        _clear_state()
+        return (False, "")
+    if _write_wh(path, original[0], original[1]):
+        _clear_state()
+        return (True, "已恢复原神分辨率 %dx%d（上次运行未正常收尾）" % original)
+    return (False, "恢复原神分辨率失败（下次启动将重试）")
 
 
 def restore_original(original, synced_wh=None):

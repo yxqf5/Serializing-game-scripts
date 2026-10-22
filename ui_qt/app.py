@@ -196,14 +196,24 @@ class MainWindow(QMainWindow):
         # 防止顺手点 X 把定时任务/挂机流程整个关掉
         self._build_tray()
 
-        # 上次异常退出遗留的分辨率切换,启动时自动恢复(崩溃兜底)
+        # 上次异常退出遗留的分辨率切换,启动时自动恢复(崩溃兜底):
+        # 桌面分辨率(display_ctrl)+ 原神注册表分辨率(game_resolution)
+        self._startup_display_msgs = []
         _done, _msg = display_ctrl.restore_if_needed()
-        self._startup_display_msg = _msg if _done else None
+        if _done:
+            self._startup_display_msgs.append(_msg)
+        try:
+            import game_resolution
+            _g_done, _g_msg = game_resolution.restore_pending()
+            if _g_done:
+                self._startup_display_msgs.append(_g_msg)
+        except Exception:
+            pass
 
         self.reload_plugins()
-        if self._startup_display_msg:
-            self.append_log(self._startup_display_msg)
-            self._startup_display_msg = None
+        for _msg in self._startup_display_msgs:
+            self.append_log(_msg)
+        self._startup_display_msgs = []
         if not self.settings.get("first_run_done"):
             self.go("first_run")
         else:
