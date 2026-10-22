@@ -250,12 +250,11 @@ class TestNotifyRunFinished(unittest.TestCase):
 
         nc.threading.Thread = spy
         try:
-            cfg = nc.notify_config(
-                {"notify_enabled": True, "notify_username": "a@qq.com",
-                 "notify_auth_code": "x"})
-            nc.notify_run_finished(cfg, [("原神", "completed")],
+            settings = {"notify_enabled": True, "notify_username": "a@qq.com",
+                        "notify_auth_code": "x"}
+            nc.notify_run_finished(settings, [("原神", "completed")],
                                    "completed", None, log=None)
-            nc.send_test_email(cfg, log=None)
+            nc.send_test_email(nc.notify_config(settings), log=None)
         finally:
             nc.threading.Thread = orig_thread
         self.assertEqual(len(created), 2)
