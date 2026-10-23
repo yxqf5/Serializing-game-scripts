@@ -24,7 +24,7 @@
 
 - 接线：RunController 开跑（队列含 `preset_game_id=endfield` 时）与 finally 收尾；app 启动时恢复遗留。
 - 测试：`tests/test_endfield_resolution.py` 9 项（同步写入/已在目标 no-op/游戏运行跳过/无注册表 no-op/还原/尊重用户改动/崩溃残留先还原再记录/restore_pending）+ `test_ui_qt.py` 集成 2 项（含终末地队列 sync+restore 全链路、不含终末地不动注册表）。全量 413 项中本修复范围内全部通过（唯一失败 test_glass_golden 为并行会话进行中的未跟踪测试，与本修复无关）。
-- 部署状态：**尚未部署**（待与并行会话的设置页草稿化工作合并后一起打包换装）。
+- 部署完成（2026-10-24 01:49）：全量 413 项测试通过 → build_exe_qt.bat 打包成功（含 verify_qt_bundle Qt DLL 校验门槛）→ UAC 提权 _restart_update.bat 换装 DEPLOY_OK，旧实例 PID 45264 结束、新实例 PID 41608 运行中；两侧 exe 字节数一致（5,583,984），安装目录 verify_qt_bundle 校验通过。换装后 01:49:36 一轮运行开跑，终末地显示模式同步已实战激活（状态文件记录 original mode=1 → target mode=0，收尾自动还原）。本次部署同时带上工作区中并行会话已完成并测试通过的改动（设置页草稿化/滚轮防护收尾/玻璃重做/MaaEnd 双账号检测）。
 
 
 
