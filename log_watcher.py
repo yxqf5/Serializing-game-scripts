@@ -290,7 +290,12 @@ class ScriptLogWatcher:
         return DEFAULT_ENCODINGS
 
     def start(self):
-        """记录起始位置；返回日志文件是否可用。"""
+        """记录起始位置；返回监控是否就绪（含「等待文件出现」的待跟随态）。
+
+        日志文件可能要等脚本启动后才创建（固定路径的首次运行、脚本启动时
+        先清理旧日志再建新文件的窗口期）。此时不再整轮放弃提取，而是进入
+        待跟随状态（path=None），poll() 探测到文件出现后自动从头监控。
+        """
         self.path = resolve_log_file(self.pattern)
         self._offset = 0
         self._pending = b""
@@ -306,7 +311,7 @@ class ScriptLogWatcher:
             except OSError:
                 self._offset = 0
             self._identity = _file_identity(self.path)
-        return self.path is not None
+        return True
 
     def _should_follow(self, path):
         """是否跟随切换到候选日志文件：只认本次运行期间创建的文件。
@@ -324,13 +329,14 @@ class ScriptLogWatcher:
         return ctime >= self._started_at - 2.0
 
     def poll(self):
-        """增量读取新增行；自动识别日志轮转（文件被替换/清空时从头读）。"""
-        if not self.path:
-            return
+        """增量读取新增行；自动识别日志轮转（文件被替换/清空时从头读）。
+
+        path 为 None（待跟随态）时先探测文件是否已出现，出现即接管。
+        """
         path = resolve_log_file(self.pattern)
         if not path:
             return
-        if path != self.path and not self._should_follow(path):
+        if self.path is not None and path != self.path and not self._should_follow(path):
             path = self.path
         try:
             size = os.path.getsize(path)

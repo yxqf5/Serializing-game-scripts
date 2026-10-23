@@ -826,10 +826,15 @@ class Runner:
             reward_patterns=p.get("reward_patterns") or [],
         )
         if watcher.start():
-            # glob 监控显示的是启动前探测到的文件（当天新日志多半还没生成），
-            # 运行中会自动跟随到新文件，注明避免用户误解。
-            note = "（脚本新建日志时会自动跟随）" if glob.has_magic(p.get("log_file") or "") else ""
-            self._tlog("[日志] 正在监控脚本日志：%s%s" % (watcher.path, note))
+            if watcher.path:
+                # glob 监控显示的是启动前探测到的文件（当天新日志多半还没生成），
+                # 运行中会自动跟随到新文件，注明避免用户误解。
+                note = "（脚本新建日志时会自动跟随）" if glob.has_magic(p.get("log_file") or "") else ""
+                self._tlog("[日志] 正在监控脚本日志：%s%s" % (watcher.path, note))
+            else:
+                # 文件还没出现（固定路径首跑/脚本启动时先清旧日志）：
+                # 待跟随，脚本建文件后自动从头监控，不放弃提取
+                self._tlog("[日志] 等待脚本日志文件出现：%s" % p.get("log_file"))
             return watcher
         self._tlog("[日志] 未找到日志文件：%s" % p.get("log_file"))
         return None
@@ -885,6 +890,10 @@ class Runner:
         """
         if watcher is None:
             return None
+        if getattr(watcher, "path", "") is None:
+            # 日志文件整轮都没出现（路径配错/脚本根本没跑）：无法判断，
+            # 不硬判「未完成」，交给调用方的 unknown 兜底文案
+            return TASK_UNKNOWN
         if not self._stopped() and self.settle_sec > 0:
             self._sleep_interruptible(self.settle_sec)
         watcher.poll()  # 确保读完最后一截增量

@@ -105,11 +105,46 @@ class TestScriptLogWatcher(unittest.TestCase):
             result = w.finish()
             self.assertTrue(any("今日日常完成" in line for line in result["daily_done"]))
 
-    def test_no_file_start_false(self):
+    def test_missing_file_stays_pending_then_follows(self):
+        """日志文件启动时不存在:进入待跟随态,文件出现后自动从头监控。
+
+        固定路径的首次运行(脚本还没写过日志)、脚本启动时先删旧日志再建
+        新文件的窗口期都会踩中;旧实现此时直接放弃监控,整轮任务的完成
+        判定/奖励提取/finish_on_done/idle_close 全部失效。
+        """
         with tempfile.TemporaryDirectory() as d:
-            w = lw.ScriptLogWatcher(log_file=os.path.join(d, "missing.log"))
-            self.assertFalse(w.start())
+            p = os.path.join(d, "fresh.log")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="gbk",
+                                    daily_done_patterns=["已完成"])
+            self.assertTrue(w.start())          # 待跟随态也算就绪
+            self.assertIsNone(w.path)
+            w.poll()
+            self.assertIsNone(w.path)           # 文件还没出现:保持待跟随
             self.assertEqual(w.finish()["daily_done"], [])
+            # watcher 独立契约:配了完成关键词没看到完成行=incomplete;
+            # 「整轮没出现文件不硬判未完成」由 runner 的 path-is-None 守卫保证
+            self.assertEqual(w.finish()["task_status"], "incomplete")
+            # 脚本创建日志文件并写入
+            _write_gbk(p, "09-01 08:00:00 | 日常任务已完成\n")
+            w.poll()
+            self.assertEqual(w.path, p)
+            result = w.finish()
+            self.assertTrue(any("日常任务已完成" in line for line in result["daily_done"]))
+            self.assertEqual(result["task_status"], "completed")
+
+    def test_pending_glob_follows_new_file_from_beginning(self):
+        """glob 目录初始为空(March7th/BetterGI 首跑形态):新建日志被从头监控。"""
+        with tempfile.TemporaryDirectory() as d:
+            w = lw.ScriptLogWatcher(log_file=os.path.join(d, "*.log"),
+                                    encoding="gbk", daily_done_patterns=["已完成"])
+            self.assertTrue(w.start())
+            self.assertIsNone(w.path)     # 目录里还没有任何日志
+            p = os.path.join(d, "2026-10-23.log")
+            _write_gbk(p, "[10:00:00] 日常任务已完成\n")
+            w.poll()
+            self.assertEqual(w.path, p)
+            result = w.finish()
+            self.assertTrue(any("日常任务已完成" in line for line in result["daily_done"]))
 
     def test_utf8_auto_decode(self):
         with tempfile.TemporaryDirectory() as d:

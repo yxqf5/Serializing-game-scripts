@@ -236,6 +236,22 @@ class TestWaitUntilAllGone(unittest.TestCase):
             rc._tasklist_running = orig
 
 
+class TestPendingLogWatcherGuard(unittest.TestCase):
+    def test_missing_log_file_all_run_keeps_unknown(self):
+        """日志文件整轮未出现(路径配错/脚本没跑):不硬判「未完成」。
+
+        watcher 待跟随整轮没等到文件时,即便其独立契约会给 incomplete
+        (配了完成关键词没看到完成行),runner 也按 unknown 交给
+        「未能确认」兜底,避免把日志路径配错误报成任务失败。
+        """
+        watcher = StubWatcher(status="incomplete")
+        watcher.path = None
+        runner = make_runner(watcher=watcher)
+        status = runner._report_task_result(
+            {"name": "X", "daily_done_patterns": ["完成"]}, watcher)
+        self.assertEqual(status, rc.TASK_UNKNOWN)
+
+
 class TestMaxRunMin(unittest.TestCase):
     def test_config_override(self):
         self.assertEqual(rc.Runner._max_run_min({"max_run_min": 30}), 30)
