@@ -18,6 +18,7 @@ import os
 import re
 import datetime
 import statistics
+import threading
 
 import log_saver
 
@@ -56,20 +57,73 @@ def parse_record_title(title):
     return start, end, m.group(3).strip()
 
 
+def _read_log_texts(log_dir):
+    """逐个读出日志目录里全部日志文本(文件名, 文本)，按日期升序。
+
+    读失败的文件跳过。两类统计(整轮记录/任务块)共用，也是缓存计数
+    的观测点(每次未命中缓存的收集恰好调用一次)。
+    """
+    for name in reversed(log_saver.list_log_days(log_dir)):   # 倒序 → 升序
+        path = os.path.join(log_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                yield name, f.read()
+        except OSError:
+            continue
+
+
+# ---------- 目录指纹缓存 ----------
+# 设置页 refresh 一次会对同一目录连做 resolve_queue_timeout_min +
+# estimate_stats(两次全量读盘+正则),开跑线程也要 collect 任务块;
+# 日志目录几十个文件、每个上百 KB,每次全读在 UI 线程上会卡顿,保留
+# 策略「一直保存」时更明显。指纹 = 文件名+mtime+大小 的集合,新日志
+# 落盘/清理旧文件都会改变指纹自动失效,命中缓存读的仍是最新数据。
+_CACHE_MAX_DIRS = 8
+_collect_lock = threading.Lock()
+_collect_cache = {"run": {}, "task": {}}   # kind -> {log_dir: (指纹, 记录列表)}
+
+
+def _dir_fingerprint(log_dir):
+    parts = []
+    for name in log_saver.list_log_days(log_dir):
+        try:
+            st = os.stat(os.path.join(log_dir, name))
+            parts.append("%s:%d:%d" % (name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    return "|".join(parts)
+
+
+def _cached_collect(kind, log_dir, collect_fn):
+    """带指纹缓存的收集入口:目录未变时直接返回上次解析结果。"""
+    key = os.path.abspath(log_dir or "")
+    fp = _dir_fingerprint(log_dir)
+    with _collect_lock:
+        hit = _collect_cache[kind].get(key)
+        if hit is not None and hit[0] == fp:
+            return hit[1]
+    records = collect_fn(log_dir)
+    with _collect_lock:
+        cache = _collect_cache[kind]
+        cache[key] = (fp, records)
+        while len(cache) > _CACHE_MAX_DIRS:   # 逐出最旧目录(测试临时目录会累积)
+            cache.pop(next(iter(cache)))
+    return records
+
+
 def collect_run_records(log_dir):
     """读取 logs 目录全部日志，返回运行记录列表（按文件日期升序）。
 
     每条：{"date", "minutes", "result", "games", "done"}。标题或摘要
     解析失败的记录跳过（旧版本日志可能缺「共 N 个游戏」行）。
+    目录未变化时走指纹缓存,不再重复读盘解析。
     """
+    return _cached_collect("run", log_dir, _collect_run_records_uncached)
+
+
+def _collect_run_records_uncached(log_dir):
     records = []
-    for name in reversed(log_saver.list_log_days(log_dir)):   # 倒序 → 升序
-        path = os.path.join(log_dir, name)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
-            continue
+    for name, text in _read_log_texts(log_dir):
         for title, body in log_saver.split_run_records(text):
             parsed = parse_record_title(title)
             if parsed is None:
@@ -215,15 +269,14 @@ def collect_task_records(log_dir):
     没有结论行的块(用户中止/日志截断)丢弃;并行任务行带线程名前缀,
     时间戳不在行首,所以用搜索而非行首匹配。并行任务与串行任务的行会
     交错,未决块按游戏名各自跟踪(pending dict),互不串块。
+    目录未变化时走指纹缓存,不再重复读盘解析。
     """
+    return _cached_collect("task", log_dir, _collect_task_records_uncached)
+
+
+def _collect_task_records_uncached(log_dir):
     records = []
-    for fname in reversed(log_saver.list_log_days(log_dir)):
-        path = os.path.join(log_dir, fname)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                text = f.read()
-        except OSError:
-            continue
+    for fname, text in _read_log_texts(log_dir):
         pending = {}   # 游戏名 → 块起始 datetime
         for line in text.splitlines():
             ts = _TASK_TS_RE.search(line)

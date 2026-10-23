@@ -146,5 +146,61 @@ class TestNormalize(unittest.TestCase):
         self.assertEqual(rs.format_minutes(120), "2 小时")
 
 
+class TestDirFingerprintCache(unittest.TestCase):
+    """目录指纹缓存:设置页/开跑对同一目录的重复统计不再反复读盘解析。"""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.log_dir = d.name
+        self._reads = 0
+        self._orig_read = rs._read_log_texts
+
+        def counting(log_dir):
+            self._reads += 1
+            return self._orig_read(log_dir)
+
+        rs._read_log_texts = counting
+
+    def tearDown(self):
+        rs._read_log_texts = self._orig_read
+        # 每个测试用独立临时目录,清空缓存避免跨用例串数据
+        with rs._collect_lock:
+            rs._collect_cache["run"].clear()
+            rs._collect_cache["task"].clear()
+
+    def test_unchanged_dir_reads_disk_once(self):
+        write_record(self.log_dir, "2026-09-28", "05:00:00", "06:15:00",
+                     "completed", games=2, done=2)
+        first = rs.collect_run_records(self.log_dir)
+        self.assertEqual(self._reads, 1)
+        # 设置页同一次 refresh 里 resolve + estimate 各调一遍 → 第二遍命中缓存
+        rs.resolve_queue_timeout_min({}, self.log_dir)
+        rs.estimate_stats(self.log_dir)
+        self.assertEqual(self._reads, 1, "目录未变不应重复读盘解析")
+        self.assertEqual(rs.collect_run_records(self.log_dir), first)
+
+    def test_new_log_invalidates_cache(self):
+        write_record(self.log_dir, "2026-09-28", "05:00:00", "06:15:00",
+                     "completed", games=2, done=2)
+        rs.collect_run_records(self.log_dir)
+        # 新一轮日志落盘(mtime/size 变化) → 指纹变化 → 重新读取
+        write_record(self.log_dir, "2026-09-29", "05:00:00", "05:30:00",
+                     "completed", games=2, done=2)
+        records = rs.collect_run_records(self.log_dir)
+        self.assertEqual(self._reads, 2)
+        self.assertEqual(len(records), 2)
+
+    def test_run_and_task_kinds_cached_independently(self):
+        write_record(self.log_dir, "2026-09-28", "05:00:00", "06:15:00",
+                     "completed", games=2, done=2)
+        rs.collect_run_records(self.log_dir)
+        rs.collect_task_records(self.log_dir)
+        self.assertEqual(self._reads, 2, "两类口径各自行缓存")
+        rs.collect_run_records(self.log_dir)
+        rs.collect_task_records(self.log_dir)
+        self.assertEqual(self._reads, 2, "两类口径都命中各自缓存")
+
+
 if __name__ == "__main__":
     unittest.main()
