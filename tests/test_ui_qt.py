@@ -124,6 +124,7 @@ class TestUiQt(unittest.TestCase):
         的话整轮运行记录(排障最需要的内容)全部丢失。
         """
         import tempfile as _tf
+        from unittest.mock import patch
         from ui_qt import run_controller as rc_mod
         from ui_qt.run_controller import RunController
         ctrl = RunController({})
