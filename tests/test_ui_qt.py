@@ -117,6 +117,35 @@ class TestUiQt(unittest.TestCase):
         self.assertEqual(counts["state"], 1, "state_changed 应只发射一次")
         self.assertEqual(counts["finished"], 1, "finished 应只发射一次")
 
+    def test_scheduled_preflight_error_logs_instead_of_modal(self):
+        """定时触发的阻断性错误不弹无人值守的模态框,写日志跳过本轮。
+
+        凌晨到点自动开跑时,弹 critical 模态框没人点会一直挂着,挡住后续
+        交互且次日定时继续叠加弹窗;定时模式应与警告同策略(写日志自动过)。
+        """
+        from PySide6.QtWidgets import QMessageBox
+        import unittest.mock
+        issues = [{"level": "error", "plugin_name": "",
+                   "message": "没有勾选任何游戏，请至少开启一个。"}]
+        called = []
+        token = self.win.controller._preflight_token
+        with unittest.mock.patch.object(
+                QMessageBox, "critical",
+                staticmethod(lambda *a, **k: called.append(a))):
+            # 手动触发:照常弹框
+            self.win._scheduled_preflight = False
+            self.win._on_preflight_done(token, [], issues)
+            self.assertEqual(len(called), 1, "手动触发应弹错误框")
+            # 定时触发:写日志跳过,不弹框
+            self.win._scheduled_preflight = True
+            self.win._on_preflight_done(token, [], issues)
+        self.assertEqual(len(called), 1, "定时触发不应再弹模态框")
+        self.assertFalse(self.win._scheduled_preflight)
+        self.assertEqual(self.win.controller.run_state.get("state"), "idle")
+        tail = [t for t, _ in self.win.log_store.lines[-3:]]
+        self.assertTrue(any("无法开始" in t and "已跳过" in t for t in tail),
+                        "应写日志说明本次定时执行已跳过:%s" % tail)
+
     # ---- 定时任务:主窗口调度状态 ----
     def test_schedule_resync_disabled(self):
         self.win.settings["schedule_enabled"] = False

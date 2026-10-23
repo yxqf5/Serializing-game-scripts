@@ -657,8 +657,14 @@ class MainWindow(QMainWindow):
         self._scheduled_preflight = False
         if preflight.has_blocking_errors(issues):
             self.controller.cancel_preflight()   # 状态复原为「就绪」
-            QMessageBox.critical(self, "无法开始",
-                                 issues[0].get("message", "没有可运行的游戏。"))
+            msg = issues[0].get("message", "没有可运行的游戏。")
+            if scheduled:
+                # 定时触发(凌晨无人值守):弹模态框没人点,会一直挂着挡住
+                # 后续交互——与警告同策略,写日志自动跳过本次,明天再试
+                self.append_log("[定时] 无法开始：%s，本次定时执行已跳过。"
+                                % msg, level="error")
+            else:
+                QMessageBox.critical(self, "无法开始", msg)
             return
         warns = [i for i in issues if i.get("level") == "warn"]
         if warns and scheduled:
