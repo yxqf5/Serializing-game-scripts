@@ -1189,6 +1189,9 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 self._force_quit = False   # 取消退出,还原托盘语义
                 return
+            # 确认退出:标记停止并把本轮已产生的日志落盘——进程即将结束,
+            # 不会再有 __DONE__ 收尾保存,不存的话整轮运行记录全部丢失
+            self.controller.shutdown_save()
         # 运行被中断时若切换过分辨率,这里兜底恢复(正常路径由 RunController finally 恢复)
         display_ctrl.restore_if_needed()
         # 退出后不再需要定时唤醒/防睡眠/显示器保持(唤醒计时器随句柄关闭失效)

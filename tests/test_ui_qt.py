@@ -117,6 +117,34 @@ class TestUiQt(unittest.TestCase):
         self.assertEqual(counts["state"], 1, "state_changed 应只发射一次")
         self.assertEqual(counts["finished"], 1, "finished 应只发射一次")
 
+    def test_shutdown_save_writes_partial_run_log(self):
+        """运行中确认退出:置停止标记并把本轮已产生的日志落盘。
+
+        正常保存随 __DONE__ 收尾执行;强退时进程即将结束,不在这里保存
+        的话整轮运行记录(排障最需要的内容)全部丢失。
+        """
+        import tempfile as _tf
+        from ui_qt import run_controller as rc_mod
+        from ui_qt.run_controller import RunController
+        ctrl = RunController({})
+        ctrl._timer.stop()
+        ctrl.run_state.update(state="running", total=2)
+        ctrl._run_started_at = datetime.datetime.now() - datetime.timedelta(minutes=3)
+        ctrl._run_tasks = [("原神", "completed")]
+        ctrl._run_log_buffer = [("[05:00:01] 开始串行执行，共 2 个游戏。", None)]
+        with _tf.TemporaryDirectory() as d, patch.object(rc_mod, "LOG_DIR", d):
+            ctrl.shutdown_save()
+            files = os.listdir(d)
+            self.assertTrue(any(n.endswith(".md") for n in files),
+                            "强退前应把本轮部分日志保存成 md:%s" % files)
+            with open(os.path.join(d, [n for n in files if n.endswith(".md")][0]),
+                      encoding="utf-8") as f:
+                text = f.read()
+        self.assertIn("用户停止", text)
+        self.assertIn("开始串行执行", text)
+        self.assertTrue(ctrl.stop_event.is_set(), "退出时应置停止标记")
+        self.assertIsNone(ctrl._run_started_at, "保存后应清运行起点")
+
     def test_scheduled_preflight_error_logs_instead_of_modal(self):
         """定时触发的阻断性错误不弹无人值守的模态框,写日志跳过本轮。
 

@@ -248,6 +248,22 @@ class RunController(QObject):
         self.state_changed.emit(self._snapshot())
         self._enqueue_log("已请求停止，正在结束当前等待…", level="warn")
 
+    def shutdown_save(self) -> None:
+        """确认退出助手时的收尾:标记停止并落盘本轮已产生的日志。
+
+        正常路径的日志保存随 __DONE__ 在 _finish_run 里执行;用户在任务
+        运行中确认退出时进程即将结束,不会再有收尾排水周期——不在这里
+        保存的话,本轮已跑任务的 md 记录全部丢失(恰恰是排障最需要的
+        日志)。stop_event 置位让运行线程尽快走停止分支收尾进程。
+        """
+        if not self.stop_event.is_set():
+            self.stop_event.set()
+        if self.run_state.get("state") in ("running", "stopping", "preflight"):
+            self.run_state.update(
+                result=self.run_state.get("result") or "stopped",
+                state="finished", message="助手已退出，本轮任务已停止")
+        self.save_run_log()
+
     # ---- 队列回调(工作线程调用,只 put) ----
     def _enqueue_log(self, msg, level=None):
         self.log_queue.put(("line", msg, level))
