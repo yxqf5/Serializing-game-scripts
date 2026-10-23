@@ -16,6 +16,26 @@
 
 **第二次执行(2026-10-18 13:12)**:终末地插件收尾清理补上官方启动器界面进程 Games.exe(见下),重打包换装重启。旧实例为管理员权限(uac_admin=True 是刻意设计),普通权限 taskkill 报拒绝访问 → 经 _restart_update.bat 提权执行(用户点一次 UAC),kill+robocopy+拉起一体完成(DEPLOY_OK,新实例 PID 29788,13:12:42),exe 字节数一致。注意:**助手程序要求管理员权限,换装收尾必然出现一次 UAC 确认,这是 Windows 对管理员进程的保护,无法也不应绕过**。
 
+## 2026-10-23 · 根治：终末地自动运行分辨率不对（开跑前自动切独占全屏，结束后还原）
+
+排查结论（证据链）：助手开跑已把桌面切到 2560×1440（16:9），但终末地按「用户上次手动游玩保存的显示模式」启动——注册表 `Software\Hypergryph\Endfield` 实测存的是**无边框**（Fullscreen mode=1）：该模式下窗口被任务栏（本机 60 物理像素，工作区 2560×1540，桌面 1440 时工作区 1380）夹成 **2560×1380**（宽高比 1.855≠1.778），MaaEnd 宽高比检查器在第一个任务（AccountSwitchStart）即 `resolution check failed` 并 `stop_task`，整轮失败。10-20/10-21/10-23 的自动运行全部如此；10-22 通过是因为用户上次手动玩用的是全屏模式。实测本机 Win11 26200 上改任务栏自动隐藏（TaskbarAl+广播）无法即时改变工作区，任务栏侧不可解。
+
+修复（模式同 game_resolution 的"切换-还原"）：新增 `endfield_resolution.py`——开跑队列含终末地时，把注册表显示模式暂改为**独占全屏（mode=0）+ 2560×1440**（独占全屏窗口=完整桌面分辨率，不受任务栏/工作区影响），任务结束/停止/异常后还原用户自己的模式与数值；游戏正在运行时跳过；崩溃兜底：状态文件记录原值+目标值，启动时 `restore_pending()` 恢复（用户已手动改过则尊重现状）。本机实测 sync/restore 往返后注册表与原值逐字节一致。
+
+- 接线：RunController 开跑（队列含 `preset_game_id=endfield` 时）与 finally 收尾；app 启动时恢复遗留。
+- 测试：`tests/test_endfield_resolution.py` 9 项（同步写入/已在目标 no-op/游戏运行跳过/无注册表 no-op/还原/尊重用户改动/崩溃残留先还原再记录/restore_pending）+ `test_ui_qt.py` 集成 2 项（含终末地队列 sync+restore 全链路、不含终末地不动注册表）。全量 413 项中本修复范围内全部通过（唯一失败 test_glass_golden 为并行会话进行中的未跟踪测试，与本修复无关）。
+- 部署状态：**尚未部署**（待与并行会话的设置页草稿化工作合并后一起打包换装）。
+
+
+
+现象：双击打包版时报 PyInstaller `ImportError: DLL load failed while importing QtCore: 找不到指定的程序`。用不带开发工具 PATH 的无管理员诊断包稳定复现；同包移除误收的 DLL 后，完整界面 `--smoke` 通过。
+
+根因：构建环境 PATH 中含 Codex/Poppler 的 `icuuc.dll`（ICU 78），PyInstaller 从该目录收进 `_internal`。Qt6Core.dll 在 Windows 上需要系统 `icuuc.dll` 的无版本函数，误收的 ICU 78 DLL 不导出这些函数，导致 WinError 127。正常命令行环境和已启动的旧实例曾掩盖此问题。
+
+- 在 `一键长草助手Qt.spec` 中排除误收的 `icuuc.dll` 与 `icudt78.dll`；`verify_qt_bundle.py` 在精简 PATH 下检查打包内容并实际加载 Qt6Core/QtCore；构建脚本增加此校验门槛。
+- 全量 401 项测试通过；修复版打包后 Qt DLL 校验通过。
+- 换装重启结果：`robocopy /MIR` 换装 rc=3（复制新文件并清除两份误收 DLL），提权复核 rc=0，两侧 exe 均为 5,576,116 字节，`verify_qt_bundle.py` 对安装目录校验通过。旧实例经 UAC 提权 `_restart_update.bat` 结束（PID 29284，22:58:25），新实例自标准目录拉起并持续运行（PID 38848，22:58:26）。当日先行部署的临时目录 `一键长草助手Qt_修复版` 已并入标准目录后删除，桌面快捷方式「一键长草助手Qt」改指标准目录。
+
 ## 2026-10-23 · 修复:代码审查十项严重问题(逐项独立提交,每项带回归测试)
 
 通读全部实现后按严重度逐项修复,一个提交一个问题(共 10 个修复提交 + 若干测试

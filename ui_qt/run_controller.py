@@ -20,6 +20,7 @@ import preflight
 import runner_core
 import run_stats
 import display_ctrl
+import endfield_resolution
 import game_resolution
 from ui_qt.core_glue import DAILY_STATE_FILE, LOG_DIR, refresh_pattern_fields
 
@@ -173,6 +174,7 @@ class RunController(QObject):
             self._display_switched = False
             self._game_res_original = None
             self._game_res_synced = None
+            self._endfield_original = None
             try:
                 target = display_ctrl.parse_target(self.settings.get("run_resolution", "off"))
                 if target:
@@ -196,6 +198,19 @@ class RunController(QObject):
                     if changed:
                         self._game_res_original = original
                         self._game_res_synced = tuple(target)
+                # 终末地:MaaEnd 的宽高比检查要求游戏窗口 16:9——无边框/
+                # 窗口模式会被任务栏夹成 2560x1380(非 16:9),第一个任务即被
+                # 掐停(2026-10-23 排查实证)。开跑前暂改独占全屏,结束后还原
+                if any(p.get("preset_game_id") == "endfield" for p in active):
+                    ef_w, ef_h = target if target else (2560, 1440)
+                    _ef_changed, ef_original, ef_msg = endfield_resolution.sync(
+                        ef_w, ef_h,
+                        game_running=bool(
+                            {"endfield.exe"} & runner_core.snapshot_running_processes()))
+                    if ef_msg:
+                        self._enqueue_log(ef_msg)
+                    if _ef_changed:
+                        self._endfield_original = ef_original
                 # 开跑前从磁盘同步插件的日志关键词/兜底字段:外部或手动
                 # 修改插件 json 后无需重启助手即可生效
                 refresh_pattern_fields(active)
@@ -232,6 +247,13 @@ class RunController(QObject):
                     self._game_res_synced = None
                     if rmsg:
                         self._enqueue_log(rmsg if done else "[警告] %s" % rmsg,
+                                          level=None if done else "warn")
+                ef_orig = getattr(self, "_endfield_original", None)
+                if ef_orig:
+                    self._endfield_original = None
+                    done, emsg = endfield_resolution.restore_original(ef_orig)
+                    if emsg:
+                        self._enqueue_log(emsg if done else "[警告] %s" % emsg,
                                           level=None if done else "warn")
                 self.log_queue.put(("__DONE__", None, None))
 

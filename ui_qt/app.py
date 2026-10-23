@@ -198,6 +198,7 @@ class MainWindow(QMainWindow):
 
         # 上次异常退出遗留的分辨率切换,启动时自动恢复(崩溃兜底):
         # 桌面分辨率(display_ctrl)+ 原神注册表分辨率(game_resolution)
+        # + 终末地显示模式(endfield_resolution)
         self._startup_display_msgs = []
         _done, _msg = display_ctrl.restore_if_needed()
         if _done:
@@ -207,6 +208,13 @@ class MainWindow(QMainWindow):
             _g_done, _g_msg = game_resolution.restore_pending()
             if _g_done:
                 self._startup_display_msgs.append(_g_msg)
+        except Exception:
+            pass
+        try:
+            import endfield_resolution
+            _ef_done, _ef_msg = endfield_resolution.restore_pending()
+            if _ef_done:
+                self._startup_display_msgs.append(_ef_msg)
         except Exception:
             pass
 

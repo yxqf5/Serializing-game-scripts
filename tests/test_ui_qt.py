@@ -469,6 +469,96 @@ class TestUiQt(unittest.TestCase):
             self.win.settings.pop(run_stats.QUEUE_TIMEOUT_KEY, None)
 
 
+class TestEndfieldResolutionIntegration(unittest.TestCase):
+    """开跑/收尾对终末地显示模式同步的编排(修复 2026-10-23 分辨率问题)。
+
+    MaaEnd 宽高比检查要求游戏窗口 16:9;无边框/窗口被任务栏夹成
+    2560x1380 导致自动运行整轮失败。队列含终末地时开跑前 sync 独占
+    全屏、收尾 restore;队列不含终末地时注册表不动。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _run_queue(self, plugins):
+        """在打桩的电源/分辨率/进程环境下跑一轮最小队列,收集 sync/restore 调用。"""
+        import threading
+        from unittest.mock import patch as _p
+        from ui_qt import run_controller as rc_mod
+        from ui_qt.run_controller import RunController
+        ctrl = RunController({"run_resolution": "2560x1440"})
+        ctrl._timer.stop()
+        calls = {"sync": [], "restore": [], "gsync": 0, "grestore": 0}
+
+        class _FakeEF:
+            @staticmethod
+            def sync(w, h, game_running=False):
+                calls["sync"].append((w, h, game_running))
+                return (True, {"mode": 1}, "已把终末地显示模式暂改为独占全屏")
+
+            @staticmethod
+            def restore_original(original):
+                calls["restore"].append(original)
+                return (True, "已还原终末地显示模式")
+
+        class _FakeGR:
+            @staticmethod
+            def sync(w, h, game_running=False):
+                calls["gsync"] += 1
+                return (False, None, "")
+
+            @staticmethod
+            def restore_original(original, synced_wh=None):
+                calls["grestore"] += 1
+                return (False, "")
+
+        plugin_stub = os.path.join(os.path.dirname(__file__), "_ef_stub.json")
+        with open(plugin_stub, "w", encoding="utf-8") as f:
+            json.dump({"launcher": plugin_stub, "name": "x"}, f)
+        try:
+            with _p.object(rc_mod.display_ctrl, "apply_for_run",
+                           return_value=(True, "已切换")), \
+                 _p.object(rc_mod.display_ctrl, "restore_if_needed",
+                           return_value=(True, "已恢复")), \
+                 _p.object(rc_mod.game_resolution, "sync", _FakeGR.sync), \
+                 _p.object(rc_mod.game_resolution, "restore_original", _FakeGR.restore_original), \
+                 _p.object(rc_mod.endfield_resolution, "sync", _FakeEF.sync), \
+                 _p.object(rc_mod.endfield_resolution, "restore_original", _FakeEF.restore_original), \
+                 _p.object(rc_mod.runner_core, "snapshot_running_processes",
+                           return_value=set()), \
+                 _p.object(rc_mod, "refresh_pattern_fields", lambda _a: None), \
+                 _p.object(rc_mod.run_stats, "resolve_queue_timeout_min",
+                           return_value=0), \
+                 _p.object(rc_mod.run_stats, "resolve_task_budgets",
+                           return_value={}), \
+                 _p.object(rc_mod.runner_core.Runner, "run_all",
+                           lambda self, plugins: None):
+                ctrl.begin_run(plugins)
+                ctrl._run_thread.join(30)
+        finally:
+            os.remove(plugin_stub)
+        return calls
+
+    def test_endfield_in_queue_syncs_and_restores(self):
+        plugins = [{"name": "明日方舟：终末地 · MaaEnd", "enabled": True,
+                    "preset_game_id": "endfield", "launcher": "x.exe"}]
+        calls = self._run_queue(plugins)
+        self.assertEqual(len(calls["sync"]), 1, "队列含终末地时应 sync 显示模式")
+        w, h, _running = calls["sync"][0]
+        self.assertEqual((w, h), (2560, 1440))
+        self.assertEqual(len(calls["restore"]), 1, "收尾时应还原显示模式")
+        self.assertEqual(calls["restore"][0], {"mode": 1})
+
+    def test_queue_without_endfield_leaves_registry_alone(self):
+        plugins = [{"name": "原神 · BetterGI", "enabled": True,
+                    "preset_game_id": "genshin", "launcher": "x.exe"}]
+        calls = self._run_queue(plugins)
+        self.assertEqual(calls["sync"], [], "队列不含终末地不应动注册表")
+        self.assertEqual(calls["restore"], [])
+
+
+
 class TestWheelGuard(unittest.TestCase):
     """滚轮防误改:未获焦点的数字/下拉/时间控件不响应滚轮。"""
 
