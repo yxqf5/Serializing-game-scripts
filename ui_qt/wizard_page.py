@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""部署向导:移植 build_first_run:2320 全套(进度/根目录/每游戏卡片/一键配置/导入/扫描/备份)。
-
-耗时操作(一键配置/深度扫描/导入/还原备份/一键导入四套)一律 threading.Thread + Signal。
-"""
+"""新手导入、配置检查及备份还原。"""
 import os
 import threading
 
@@ -14,12 +11,13 @@ import runner_core
 import ui_qt.core_glue as glue
 import ui_qt.dialogs as dlg
 from ui_qt import theme
+from ui_qt.import_flow import ImportPreview, check_launcher, commit_choices, existing_plugin
 from ui_qt.widgets import exe_icon, game_tile_color, pill
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QUrl, Signal, QTimer
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
+    QFileDialog, QFrame, QHBoxLayout, QLabel, QDialog,
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
@@ -54,14 +52,9 @@ class _ClickWidget(QWidget):
 class WizardPage(QWidget):
     # 一键配置完成:preset_id, 结果 dict
     _setup_done = Signal(str, dict)
-    # 深度扫描完成:token, preset_id, 候选列表
-    _scan_done = Signal(int, str, list)
-    # 导入单游戏完成:game_id, script_id, plugin|None, 错误信息
-    _import_done = Signal(str, str, object, str)
+    _scan_done = Signal(int, object, object, str, bool, str)
     # 还原备份完成:preset_id, 还原文件列表, 备份名, 错误信息
     _restore_done = Signal(str, list, str, str)
-    # 一键导入常用四套完成
-    _defaults_done = Signal()
 
     def __init__(self, main):
         super().__init__()
@@ -77,9 +70,9 @@ class WizardPage(QWidget):
 
         self._setup_done.connect(self._on_setup_done)
         self._scan_done.connect(self._on_scan_done)
-        self._import_done.connect(self._on_import_done)
         self._restore_done.connect(self._on_restore_done)
-        self._defaults_done.connect(self._on_defaults_done)
+        self._focus_game = ""
+        self._feedback = ""
 
         self.refresh()
 
@@ -95,17 +88,30 @@ class WizardPage(QWidget):
         hv = QVBoxLayout(head)
         hv.setContentsMargins(26, 28, 26, 10)
         hv.setSpacing(8)
-        title = QLabel("部署向导")
-        title.setFont(theme.font(s, 22, True))
-        hv.addWidget(title)
-        intro = QLabel("把多个游戏的自动脚本排队运行：一次只跑一个，跑完自动切换下一个。"
-                       "按下面卡片逐款完成：官方下载安装 → 导入 → 一键配置，绿勾即就绪。")
-        intro.setFont(theme.font(s, 11))
+        title_row = QHBoxLayout()
+        title = QLabel("导入游戏助手")
+        title.setFont(theme.font_display(s, 21, True))
+        title_row.addWidget(title)
+        title_row.addStretch()
+        self._admin_note = QLabel()
+        self._admin_note.setFont(theme.font(s, 9))
+        title_row.addWidget(self._admin_note)
+        hv.addLayout(title_row)
+        intro = QLabel("已安装助手可直接选择文件，或扫描文件夹批量导入。还没安装？展开游戏卡片查看下载和配置步骤。")
         intro.setWordWrap(True)
         hv.addWidget(intro)
-        self._admin_note = QLabel("")
-        self._admin_note.setFont(theme.font(s, 10, True))
-        hv.addWidget(self._admin_note)
+        tools = QHBoxLayout()
+        self._folder_btn = self._chip("扫描文件夹", self._pick_root)
+        self._folder_btn.setProperty("class", "accent")
+        self._auto_btn = self._chip("自动查找", lambda: self._scan())
+        self._cancel_btn = self._chip("取消搜索", self._cancel_scan)
+        tools.addWidget(self._folder_btn)
+        tools.addWidget(self._auto_btn)
+        tools.addWidget(self._cancel_btn)
+        self._status = self._hint("")
+        self._status.setTextFormat(Qt.PlainText)
+        tools.addWidget(self._status, 1)
+        hv.addLayout(tools)
         root.addWidget(head)
 
         # 卡片滚动区(refresh() 重建)
@@ -119,13 +125,13 @@ class WizardPage(QWidget):
         bf = QWidget()
         bl = QHBoxLayout(bf)
         bl.setContentsMargins(26, 12, 26, 20)
-        finish = QPushButton("进入主页")
-        finish.setProperty("class", "accent")
-        finish.clicked.connect(self._first_run_finish)
-        bl.addWidget(finish)
-        bl.addWidget(self._chip("一键导入常用四套", self._first_run_import))
-        bl.addWidget(self._chip("打开使用帮助", lambda: self.main.go("help")))
+        bl.addWidget(self._chip("使用帮助", lambda: self.main.go("help")))
+        bl.addWidget(self._chip("自定义脚本", lambda: self.main.go("add", plugin="manual")))
         bl.addStretch(1)
+        self._finish = QPushButton("进入主页")
+        self._finish.setProperty("class", "accent")
+        self._finish.clicked.connect(self._first_run_finish)
+        bl.addWidget(self._finish)
         root.addWidget(bf)
 
     def _chip(self, text, cmd):
@@ -143,31 +149,6 @@ class WizardPage(QWidget):
         lab.setWordWrap(True)
         return lab
 
-    def _panel_card(self, title="", status_text="", status_color=None):
-        """向导卡片:标题 + 右侧状态徽标,返回内容容器。"""
-        t = _theme_of(self.main.settings)
-        box = QFrame()
-        box.setObjectName("wizPanel")
-        box.setStyleSheet("QFrame#wizPanel { background: %s; border: 1px solid %s; }"
-                          % (t["card"], t["line"]))
-        v = QVBoxLayout(box)
-        v.setContentsMargins(16, 14, 16, 14)
-        v.setSpacing(8)
-        if title:
-            top = QHBoxLayout()
-            title_lbl = QLabel(title)
-            title_lbl.setFont(theme.font_display(self.main.settings, 13, True))
-            title_lbl.setStyleSheet("border: none;")
-            top.addWidget(title_lbl)
-            top.addStretch(1)
-            if status_text:
-                st = QLabel(status_text)
-                st.setFont(theme.font(self.main.settings, 10, True))
-                st.setStyleSheet("border: none; color: %s;" % (status_color or t["sub"]))
-                top.addWidget(st)
-            v.addLayout(top)
-        return box, v
-
     # ---------------- 重建(refresh) ----------------
     def refresh(self) -> None:
         s = self.main.settings
@@ -182,7 +163,7 @@ class WizardPage(QWidget):
             self._admin_note.setText("● 管理员模式")
             self._admin_note.setStyleSheet("color: %s;" % t["ok"])
         else:
-            self._admin_note.setText("● 非管理员 · 非管理员模式，部分脚本可能启动失败")
+            self._admin_note.setText("● 非管理员模式，部分脚本可能启动失败")
             self._admin_note.setStyleSheet("color: %s;" % t["warn"])
 
         # 重建卡片容器
@@ -200,54 +181,23 @@ class WizardPage(QWidget):
         except Exception:
             games = []
 
-        # 就绪进度总览
-        plugins = getattr(self.main, "plugins", None)
-        if plugins is None:
-            plugins = glue.load_plugins()
-        imported = [g for g in games if self._plugin_for_game(g, plugins)]
-        ready = [g for g in imported
-                 if self._plugin_ready(self._plugin_for_game(g, plugins))]
-        prog, pv = self._panel_card("部署进度")
-        if imported:
-            bar = QProgressBar()
-            bar.setRange(0, max(1, len(imported)))
-            bar.setValue(len(ready))
-            bar.setTextVisible(False)
-            bar.setFixedHeight(8)
-            pv.addWidget(bar)
-            note = "" if len(games) <= len(imported) else \
-                "，还有 %d 款未导入" % (len(games) - len(imported))
-            status = QLabel("已就绪 %d / %d 款已导入的助手%s" % (
-                len(ready), len(imported), note))
-            status.setFont(theme.font(s, 11, True))
-            status.setStyleSheet("border: none; color: %s;"
-                                 % (t["ok"] if len(ready) == len(imported) else t["fg"]))
-            pv.addWidget(status)
-        else:
-            tip = QLabel("还没有导入任何助手 —— 先点卡片上的「官方下载」安装，再点「导入此游戏」。")
-            tip.setFont(theme.font(s, 11, True))
-            tip.setStyleSheet("border: none; color: %s;" % t["warn"])
-            tip.setWordWrap(True)
-            pv.addWidget(tip)
-        v.addWidget(prog)
-
-        # 助手安装根目录（可选，提高自动搜索命中率）
-        rootbox, rv = self._panel_card("助手安装根目录（可选）")
-        rv.addWidget(self._hint("如果几款助手都装在同一个文件夹，指定它，自动搜索路径会更准更快。"))
-        erow = QHBoxLayout()
-        root_dir = pr.get_assistants_root(s)
-        self._root_edit = QLineEdit(root_dir)
-        self._root_edit.setReadOnly(True)
-        erow.addWidget(self._root_edit, 1)
-        erow.addWidget(self._chip("浏览…", self._pick_root))
-        if root_dir:
-            erow.addWidget(self._chip("清除", self._clear_root))
-        rv.addLayout(erow)
-        v.addWidget(rootbox)
-
-        # 每款游戏一张卡片
-        for g in games:
-            v.addWidget(self._game_card(g, plugins))
+        plugins = self.main.plugins
+        self._cards = {}
+        self._ready_count = 0
+        imported = sum(existing_plugin(plugins, g) is not None for g in games)
+        for game in games:
+            card = self._game_card(game, plugins)
+            self._cards[game["id"]] = card
+            v.addWidget(card)
+        self._finish.setText("进入主页" if imported else "暂时跳过")
+        self._default_status = (
+            f"已导入 {imported} 款，{self._ready_count} 款检查通过。首次运行建议在主页只开一款。"
+            if imported else "扫描后可预览路径，只导入你勾选的助手。")
+        if not games:
+            self._default_status = "预设加载失败，请检查安装包是否完整。"
+        self._show_state()
+        if self._focus_game:
+            QTimer.singleShot(0, self._scroll_to_game)
 
         disclaimer = QLabel("使用即表示您已阅读并同意免责声明（见「使用帮助」或 DISCLAIMER.md）。")
         disclaimer.setFont(theme.font(s, 9))
@@ -257,33 +207,38 @@ class WizardPage(QWidget):
         v.addStretch(1)
 
     # ---------------- 数据 ----------------
-    def _plugin_for_game(self, game, plugins=None):
-        if plugins is None:
-            plugins = getattr(self.main, "plugins", []) or []
-        gid = game.get("id", "")
-        for p in plugins:
-            if p.get("preset_game_id", "") == gid:
-                return p
-        return None
+    def _scroll_to_game(self):
+        card = self._cards.get(self._focus_game)
+        self._focus_game = ""
+        if card:
+            self._scroll.verticalScrollBar().setValue(card.y())
 
-    def _plugin_ready(self, p, checks=None):
-        if not p:
+    def _show_state(self):
+        self._folder_btn.setEnabled(not self._importing)
+        self._auto_btn.setEnabled(not self._importing)
+        self._cancel_btn.setVisible(self._importing)
+        self._status.setText("正在查找助手程序，找到后可预览路径…" if self._importing
+                             else self._feedback or self._default_status)
+
+    def _available(self):
+        if self.main._task_busy():
+            dlg.showinfo(self, "任务正在运行", "请等队列结束后再修改脚本配置。")
             return False
-        launcher = p.get("launcher", "")
-        if not launcher or not os.path.isfile(launcher):
+        if self._setting_up or self._restoring or self._importing:
+            dlg.showinfo(self, "操作进行中", "请等待当前操作完成，或先取消搜索。")
             return False
-        if checks is None:
-            checks = assistant_setup.verify_for_plugin(p)
-        return bool(checks) and all(c.get("ok") for c in checks)
+        return True
 
     def _open_url(self, url):
         if url:
-            QDesktopServices.openUrl(QUrl(url))
+            if not QDesktopServices.openUrl(QUrl(url)):
+                dlg.showinfo(self, "请在浏览器中打开", url)
 
     def _expand_plugin(self, plugin):
         """动作完成后自动展开对应卡片,让用户看到检查项/回显。"""
         if plugin and plugin.get("preset_game_id"):
-            self._expanded.add(plugin["preset_game_id"])
+            self._focus_game = plugin["preset_game_id"]
+            self._expanded.add(self._focus_game)
 
     def _log_line(self, text, level="info"):
         try:
@@ -327,7 +282,7 @@ class WizardPage(QWidget):
             self._expanded.add(gid)
         open_ = gid in self._expanded
         detail.setVisible(open_)
-        chev.setText("▾" if open_ else "▸")
+        chev.setText("收起" if open_ else "展开")
 
     def _game_card(self, game, plugins=None):
         """单款游戏一张收起式卡:头部 = 图标+名称+状态徽标+展开箭头;
@@ -338,7 +293,13 @@ class WizardPage(QWidget):
         gid = game.get("id", "")
         scripts = game.get("scripts", [])
         sname = scripts[0].get("name", "") if scripts else ""
-        p = self._plugin_for_game(game, plugins)
+        p = existing_plugin(plugins, game)
+        script = scripts[0]
+        launcher_ok = bool(p and os.path.isfile(p.get("launcher") or ""))
+        checks = assistant_setup.verify_for_plugin(p) if launcher_ok else []
+        ready = bool(checks) and all(c.get("ok") for c in checks)
+        if ready:
+            self._ready_count += 1
 
         card = QFrame()
         card.setObjectName("wizCard")
@@ -356,27 +317,27 @@ class WizardPage(QWidget):
         hh.setContentsMargins(14, 12, 14, 12)
         hh.setSpacing(12)
         hh.addWidget(self._wizard_icon(game, p))
-        title = ("%s · %s" % (gname, sname)) if sname else gname
-        title_lbl = QLabel(title)
-        title_lbl.setFont(theme.font_display(s, 13, True))
-        title_lbl.setStyleSheet("border: none; background: transparent;")
-        hh.addWidget(title_lbl, 1)
-        if p is None:
-            hh.addWidget(pill("未导入", s, "info", "info_soft"))
+        labels = QVBoxLayout()
+        labels.setSpacing(3)
+        title_lbl = QLabel(gname + "  ·  " + sname.split(" · ")[0])
+        title_lbl.setFont(theme.font_display(s, 12, True))
+        title_lbl.setStyleSheet("border: none;")
+        title_lbl.setWordWrap(True)
+        labels.addWidget(title_lbl)
+        labels.addWidget(self._hint(script.get("summary", "") + "  " + script["launcher_filename"]))
+        hh.addLayout(labels, 1)
+        if not launcher_ok:
+            if p:
+                hh.addWidget(pill("路径失效", s, "err", "err_soft", dot_key="err"))
+            hh.addWidget(self._chip("修复路径" if p else "选择文件",
+                                   lambda: self._browse_game(game)))
+        elif ready:
+            hh.addWidget(pill("检查通过", s, "ok", "ok_soft", dot_key="ok"))
         else:
-            launcher_ok = bool(p.get("launcher")) and os.path.isfile(p.get("launcher", ""))
-            if not launcher_ok:
-                hh.addWidget(pill("待设置路径", s, "err", "err_soft", dot_key="err"))
-            elif self._plugin_ready(p):
-                hh.addWidget(pill("就绪", s, "ok", "ok_soft", dot_key="ok"))
-            else:
-                hh.addWidget(pill("待配置", s, "warn", "warn_soft", dot_key="warn"))
+            hh.addWidget(pill("待配置", s, "warn", "warn_soft", dot_key="warn"))
         expanded = gid in self._expanded
-        chev = QLabel("▾" if expanded else "▸")
-        chev.setFont(theme.font_display(s, 11))
-        chev.setStyleSheet("color:%s; background: transparent;" % t["sub"])
-        chev.setFixedWidth(18)
-        chev.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        chev = self._chip("收起" if expanded else "展开",
+                          lambda: self._toggle_card(gid, detail, chev))
         hh.addWidget(chev)
         v.addWidget(head)
 
@@ -387,7 +348,7 @@ class WizardPage(QWidget):
         dv.setSpacing(6)
         dv.addWidget(self._hline())
         dv.addSpacing(4)
-        self._fill_game_detail(dv, game, p)
+        self._fill_game_detail(dv, game, p, checks)
         detail.setVisible(expanded)
         v.addWidget(detail)
 
@@ -401,34 +362,26 @@ class WizardPage(QWidget):
         line.setStyleSheet("background:%s; border:none;" % t["line"])
         return line
 
-    def _fill_game_detail(self, dv, game, p):
-        """往详情区填:检查项 / 结果回显 / 操作按钮(旧卡片内容,间距放开)。"""
+    def _fill_game_detail(self, dv, game, p, checks):
         s = self.main.settings
         t = _theme_of(s)
-
-        if p is None:
-            tip = QLabel("还没使用这款脚本？点「官方下载」安装好后再点「导入此游戏」。")
-            tip.setFont(theme.font(s, 10))
-            tip.setStyleSheet("border: none; color: %s;" % t["sub"])
-            tip.setWordWrap(True)
-            dv.addWidget(tip)
-            btns = QHBoxLayout()
-            btns.setSpacing(8)
-            btns.addSpacing(2)
-            dv.addLayout(btns)
-            import_btn = QPushButton("导入此游戏并检测路径")
-            import_btn.setProperty("class", "accent")
-            import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            import_btn.clicked.connect(lambda _=False, g=game: self._import_game(g))
-            btns.addWidget(import_btn)
-            self._dl_buttons(btns, game, first_padx=4)
+        script = game["scripts"][0]
+        dv.addWidget(self._hint(script.get("first_step", "")))
+        if p:
+            path = self._hint("当前程序  " + (p.get("launcher") or "未设置"))
+            path.setTextFormat(Qt.PlainText)
+            path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            dv.addWidget(path)
+        if not p or not os.path.isfile(p.get("launcher") or ""):
+            dv.addWidget(self._hint("已安装就点「选择文件」或「修复路径」。还没安装可先打开项目下载页。"))
+            row = QHBoxLayout()
+            row.addWidget(self._chip("查找这款助手", lambda: self._scan(game=game)))
+            self._dl_buttons(row, game)
+            dv.addLayout(row)
             return
 
-        launcher_ok = bool(p.get("launcher")) and os.path.isfile(p.get("launcher", ""))
         supported = p.get("preset_id", "") in assistant_setup.SUPPORTED_PRESET_IDS
-        checks = assistant_setup.verify_for_plugin(p) if launcher_ok else []
-
-        if launcher_ok and checks:
+        if checks:
             for c in checks:
                 row = QHBoxLayout()
                 row.setSpacing(8)
@@ -438,6 +391,7 @@ class WizardPage(QWidget):
                                    % (t["ok"] if c.get("ok") else t["warn"]))
                 row.addWidget(mark)
                 name_lbl = QLabel(c.get("name", ""))
+                name_lbl.setWordWrap(True)
                 name_lbl.setFont(theme.font(s, 10))
                 name_lbl.setStyleSheet("border: none;")
                 row.addWidget(name_lbl)
@@ -452,13 +406,10 @@ class WizardPage(QWidget):
                     hint.setWordWrap(True)
                     hint_row.addWidget(hint)
                     dv.addLayout(hint_row)
-        elif not launcher_ok:
-            tip = QLabel("还没找到启动器程序 —— 先安装助手，再点「重新检测」；"
-                         "装在冷门位置就点「浏览…」手动指定。")
-            tip.setFont(theme.font(s, 10))
-            tip.setStyleSheet("border: none; color: %s;" % t["sub"])
-            tip.setWordWrap(True)
-            dv.addWidget(tip)
+        if not supported:
+            dv.addWidget(self._hint("请在脚本里完成上面的设置，再点「编辑」勾选已完成的待办。"))
+        elif checks and all(c.get("ok") for c in checks):
+            dv.addWidget(self._hint("配置检查已通过。进入主页单独试跑，确认奖励和退出情况。"))
 
         # 一键配置后的结果回显
         res = self._wizard_result.get(p.get("preset_id", ""))
@@ -486,19 +437,25 @@ class WizardPage(QWidget):
         btns.setSpacing(8)
         btns.addSpacing(2)
         dv.addLayout(btns)
-        if launcher_ok and supported:
-            setup_btn = QPushButton("一键配置")
+        if supported and not (checks and all(c.get("ok") for c in checks)):
+            setup_btn = self._chip("一键配置", lambda: self._apply_setup(p))
             setup_btn.setProperty("class", "accent")
-            setup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            setup_btn.clicked.connect(lambda _=False, pl=p: self._apply_setup(pl))
             btns.addWidget(setup_btn)
-        if launcher_ok:
-            btns.addWidget(self._chip("重新检测", lambda _=False, pl=p: self._rescan(pl)))
-            btns.addWidget(self._chip("浏览…", lambda _=False, pl=p: self._browse(pl)))
-            btns.addWidget(self._chip("编辑", lambda _=False, pl=p: self.main.open_edit(pl)))
-            if assistant_setup.list_backups(p.get("preset_id", "")):
-                btns.addWidget(self._chip("还原备份", lambda _=False, pl=p: self._restore(pl)))
-        self._dl_buttons(btns, game, first_padx=0)
+        btns.addWidget(self._chip("重新检查", lambda: self._recheck(p)))
+        btns.addWidget(self._chip("更换路径", lambda: self._browse_game(game)))
+        btns.addWidget(self._chip("编辑", lambda: self.main.open_edit(p)))
+        if assistant_setup.list_backups(p.get("preset_id", "")):
+            btns.addWidget(self._chip("还原备份", lambda: self._restore(p)))
+        btns.addStretch()
+        links = QHBoxLayout()
+        self._dl_buttons(links, game, first_padx=0)
+        dv.addLayout(links)
+
+    def _recheck(self, plugin):
+        self._wizard_result.pop(plugin["preset_id"], None)
+        self._expand_plugin(plugin)
+        self._feedback = ""
+        self.refresh()
 
     def _dl_buttons(self, layout, game, first_padx=8):
         """「↗ 官方下载」「使用文档」按钮组(照 _wizard_dl_buttons:2515)。"""
@@ -513,62 +470,114 @@ class WizardPage(QWidget):
             layout.addWidget(self._chip("使用文档", lambda _=False, u=doc: self._open_url(u)))
         layout.addStretch(1)
 
-    # ---------------- 导入单游戏(线程) ----------------
-    def _import_game(self, game):
-        if self._importing:
+    def _pick_root(self):
+        if not self._available():
             return
-        gid = game.get("id", "")
-        scripts = game.get("scripts", [])
-        sid = scripts[0].get("id", "") if scripts else ""
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择存放助手的文件夹", pr.get_assistants_root(self.main.settings))
+        if folder:
+            self._scan(folder=folder)
+
+    def _cancel_scan(self):
+        self._scan_token += 1
+        self._importing = False
+        self._feedback = "已取消搜索，未修改队列。"
+        self._show_state()
+
+    def _scan(self, game=None, folder=""):
+        if not self._available():
+            return
+        try:
+            games = [game] if game else pc.list_games()
+        except Exception as exc:
+            dlg.showerror(self, "无法读取预设", str(exc))
+            return
+        settings = {"assistants_root": pr.get_assistants_root(self.main.settings),
+                    "path_cache": dict(self.main.settings.get("path_cache") or {})}
+        self._scan_token += 1
+        token = self._scan_token
         self._importing = True
-        settings = self.main.settings
+        self._show_state()
 
         def worker():
             try:
-                plugin = pc.resolve_and_build(gid, sid, settings)
-                err = ""
-            except Exception as e:
-                plugin = None
-                err = str(e)
-            self._import_done.emit(gid, sid, plugin, err)
+                roots = [folder] if folder else pr.default_search_roots(glue.BASE_DIR, settings)
+                found, timed_out = pr.scan_installations(
+                    [g["scripts"][0] for g in games], roots, None if folder else settings)
+                error = ""
+            except Exception as exc:
+                found, timed_out, error = {}, False, str(exc)
+            try:
+                self._scan_done.emit(token, games, found, folder, timed_out, error)
+            except RuntimeError:
+                pass  # 窗口已关闭
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_import_done(self, gid, sid, plugin, err):
+    def _on_scan_done(self, token, games, found, folder, timed_out, error):
+        if token != self._scan_token:
+            return
         self._importing = False
-        if err:
-            dlg.showerror(self, "导入失败", err)
+        self._feedback = ""
+        self._show_state()
+        if self.main.current_view != "first_run":
             return
-        if plugin is None:
+        if error:
+            dlg.showerror(self, "查找失败", error)
             return
-        if not plugin.get("launcher"):
-            game_name = plugin.get("name", gid)
-            go_on = dlg.askyesno(
-                self, "未找到启动器",
-                "没有自动找到 %s 的启动器。\n\n已安装好了？点「是」手动选择启动器程序；\n"
-                "还没安装？点「否」，先点「官方下载」安装后再来导入。" % game_name)
-            if not go_on:
+        self._preview(games, found, folder, timed_out)
+
+    def _browse_game(self, game):
+        if not self._available():
+            return
+        script = game["scripts"][0]
+        old = existing_plugin(self.main.plugins, game) or {}
+        folder = os.path.dirname(old.get("launcher") or "")
+        if not os.path.isdir(folder):
+            folder = pr.get_assistants_root(self.main.settings)
+        expected = script["launcher_filename"]
+        path, _ = QFileDialog.getOpenFileName(self, "选择 " + expected, folder,
+                                              f"程序 (*.exe)")
+        if not path:
+            return
+        try:
+            check_launcher(script, path)
+        except ValueError as exc:
+            dlg.showwarning(self, "文件不匹配", str(exc))
+            return
+        self._preview([game], {script["id"]: [os.path.normpath(path)]}, folder)
+
+    def _preview(self, games, found, folder, timed_out=False):
+        if not self._available():
+            return
+        preview = ImportPreview(self, games, self.main.plugins, found,
+                                folder=folder, timed_out=timed_out)
+        try:
+            if preview.exec() != QDialog.Accepted or not self._available():
                 return
-            override, _f = QFileDialog.getOpenFileName(self, "选择启动器程序（exe）")
-            if not override:
-                return
+            choices = preview.choices()
             try:
-                plugin = pc.resolve_and_build(gid, sid, self.main.settings,
-                                              launcher_override=override)
-            except Exception as e:
-                dlg.showerror(self, "导入失败", str(e))
+                saved = commit_choices(self.main.settings, choices)
+            except Exception as exc:
+                dlg.showerror(self, "导入失败", str(exc))
                 return
-        pc.save_plugin_file(plugin)
-        if plugin.get("launcher"):
-            pr.update_path_cache(self.main.settings, sid, plugin.get("launcher"))
-            glue.save_settings(self.main.settings)
-        self.main.reload_and_render()
-        self._expand_plugin(plugin)
-        self.refresh()
+        finally:
+            preview.deleteLater()
+        if saved:
+            self.main.reload_and_render()
+            self._feedback = f"已保存 {len(saved)} 项。检查脚本设置，再到主页单独试跑。"
+            for plugin in saved:
+                self._wizard_result.pop(plugin["preset_id"], None)
+            self._expand_plugin(saved[0])
+            self.refresh()
 
     # ---------------- 一键配置(线程,照 _wizard_apply_setup:2558) ----------------
     def _apply_setup(self, plugin):
-        if self._setting_up:
+        if not self._available():
+            return
+        if not dlg.askyesno(self, "确认一键配置",
+                            "请先关闭对应的脚本。将备份并修改该脚本的启动或收尾设置，"
+                            "请自行检查日常任务清单。继续配置「%s」吗？" % plugin["name"]):
             return
         pid = plugin.get("preset_id", "")
         self._setting_up = True
@@ -581,6 +590,7 @@ class WizardPage(QWidget):
 
     def _on_setup_done(self, pid, r):
         self._setting_up = False
+        self._feedback = ""
         self._wizard_result[pid] = r
         if r.get("ok") and r.get("applied"):
             # 找到插件名写日志
@@ -600,79 +610,9 @@ class WizardPage(QWidget):
         # 重建卡片 → verify_for_plugin 重新显示检查结果
         self.refresh()
 
-    # ---------------- 重新检测(线程,照 _wizard_rescan:2568) ----------------
-    def _rescan(self, plugin):
-        pid = plugin.get("preset_id", "")
-        script = None
-        try:
-            script = pc.find_script_by_preset_id(pc.load_catalog(), pid)[1]
-        except Exception:
-            script = None
-        if not script:
-            dlg.showinfo(self, "重新检测", "没有这款脚本的预设信息，请点「浏览…」手动指定。")
-            return
-        self._scan_token += 1
-        token = self._scan_token
-        settings = self.main.settings
-
-        def worker():
-            roots = pr.default_search_roots(glue.BASE_DIR, settings)
-            candidates = pr.resolve_all_candidates(script, roots, max_results=5,
-                                                   timeout_sec=10, settings=settings)
-            self._scan_done.emit(token, pid, candidates)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_scan_done(self, token, pid, candidates):
-        """照 _wizard_apply_scan:2590:命中即写入插件并缓存。"""
-        if token != self._scan_token:
-            return
-        p = None
-        for x in getattr(self.main, "plugins", []) or []:
-            if x.get("preset_id", "") == pid:
-                p = x
-                break
-        if not p:
-            return
-        if candidates:
-            path = os.path.normpath(candidates[0])
-            p["launcher"] = path
-            glue.save_plugin(p)
-            pr.update_path_cache(self.main.settings, pid, path)
-            glue.save_settings(self.main.settings)
-            self.main.reload_and_render()
-            self._log_line("「%s」已自动定位启动器：%s" % (p.get("name", ""), path), level="info")
-            self._expand_plugin(p)
-        else:
-            dlg.showinfo(
-                self, "未找到启动器",
-                "自动搜索没有找到「%s」的启动器。\n\n"
-                "确认已安装后，点「浏览…」手动选择安装目录里的启动器程序；\n"
-                "或者先在上方设置「助手安装根目录」再重新检测。" % p.get("name", ""))
-            return
-        self.refresh()
-
-    # ---------------- 浏览(照 _wizard_browse:2615) ----------------
-    def _browse(self, plugin):
-        init = pr.get_assistants_root(self.main.settings)
-        if not init or not os.path.isdir(init):
-            cur = plugin.get("launcher", "") or ""
-            d = os.path.dirname(cur)
-            init = d if d and os.path.isdir(d) else glue.BASE_DIR
-        picked, _f = QFileDialog.getOpenFileName(self, "选择启动器程序（exe）", init)
-        if not picked:
-            return
-        plugin["launcher"] = os.path.normpath(picked)
-        glue.save_plugin(plugin)
-        pr.update_path_cache(self.main.settings, plugin.get("preset_id", ""), plugin["launcher"])
-        glue.save_settings(self.main.settings)
-        self.main.reload_and_render()
-        self._expand_plugin(plugin)
-        self.refresh()
-
     # ---------------- 还原备份(线程,照 _wizard_restore:2632) ----------------
     def _restore(self, plugin):
-        if self._restoring:
+        if not self._available():
             return
         pid = plugin.get("preset_id", "")
         backups = assistant_setup.list_backups(pid)
@@ -700,6 +640,7 @@ class WizardPage(QWidget):
 
     def _on_restore_done(self, pid, files, name, err):
         self._restoring = False
+        self._wizard_result.pop(pid, None)
         plugin = None
         for p in getattr(self.main, "plugins", []) or []:
             if p.get("preset_id", "") == pid:
@@ -719,44 +660,10 @@ class WizardPage(QWidget):
             dlg.showerror(self, "还原备份", "还原失败，请检查文件是否被占用。")
         self.refresh()
 
-    # ---------------- 根目录 ----------------
-    def _pick_root(self):
-        d = QFileDialog.getExistingDirectory(self, "选择助手安装根目录")
-        if not d:
-            return
-        self.main.settings["assistants_root"] = os.path.normpath(d)
-        glue.save_settings(self.main.settings)
-        self.refresh()
-
-    def _clear_root(self):
-        self.main.settings["assistants_root"] = ""
-        glue.save_settings(self.main.settings)
-        self.refresh()
-
-    # ---------------- 底部动作 ----------------
-    def _first_run_import(self):
-        if self._importing:
-            return
-        self._importing = True
-        settings = self.main.settings
-
-        def worker():
-            try:
-                pc.import_default_plugins(settings)
-            except Exception:
-                pass
-            self._defaults_done.emit()
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_defaults_done(self):
-        self._importing = False
-        self.main.save_settings_soon()
-        self.main.reload_and_render()
-        self.refresh()
-
     def _first_run_finish(self):
-        """照 _first_run_finish:2690:写 first_run_done → 回主页。"""
+        """保存首次引导完成状态。"""
+        if self._importing:
+            self._cancel_scan()
         self.main.settings["first_run_done"] = True
         self.main.save_settings_soon()
         self.main.go("home")

@@ -13,6 +13,8 @@
       "scripts": [
         {
           "id": "bettergi_onedragon",
+          "summary": "启动 BetterGI 的一条龙，按你选好的顺序处理委托、树脂和领奖。",
+          "first_step": "先在 BetterGI 选好一条龙任务，确认能进入游戏并在结束后关闭。",
           "name": "BetterGI · 一条龙",
           "log_file_relative": "log/better-genshin-impact*.log",
           "log_encoding": "utf-8",
@@ -55,6 +57,8 @@
       "scripts": [
         {
           "id": "m7a_main",
+          "summary": "执行 March7th 的完整日常，按日志核对每日实训。",
+          "first_step": "先打开 March7th 完成初始化，设置游戏位置和日常项目。请选择带 Launcher 的文件。",
           "name": "March7th · 完整运行",
           "log_file_relative": "logs/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log",
           "log_encoding": "utf-8",
@@ -98,6 +102,8 @@
       "scripts": [
         {
           "id": "onedragon",
+          "summary": "按 OneDragon 中勾选的应用运行一条龙，检查活跃度奖励。",
+          "first_step": "打开 OneDragon，确认当前账号的任务列表已勾选活跃度奖励。",
           "name": "OneDragon · 一条龙",
           "launcher_filename": "OneDragon-Launcher.exe",
           "launcher_globs": [
@@ -142,8 +148,15 @@
       "scripts": [
         {
           "id": "maa_gui",
+          "summary": "通过 ADB 操作安卓模拟器，执行公招、基建、作战和领奖等已选任务。",
+          "first_step": "先在 MuMu 登录明日方舟，再到 MAA 连接设置做截图测试。勾选领取奖励。新建预设默认并行，可在主页关闭。",
           "name": "MAA · 一键长草（MuMu/ADB）",
           "launcher_filename": "MAA.exe",
+          "log_file_relative": "debug/asst.log",
+          "log_encoding": "auto",
+          "daily_done_patterns": ["TaskChainCompleted.*\"taskchain\":\"Award\""],
+          "daily_pending_patterns": ["SubTaskError.*\"taskchain\":\"Award\""],
+          "stamina_patterns": ["Current Sanity: \\d+"],
           "launcher_globs": [
             "**/MAA.exe",
             "**/MAA-v*/MAA.exe"
@@ -180,6 +193,8 @@
       "scripts": [
         {
           "id": "maaend_gui",
+          "summary": "在电脑上运行终末地，按当前启用的切号和日常领奖任务核对完成进度。",
+          "first_step": "在 MaaEnd 队首添加「启动游戏（PC）」，通过鹰角启动器进入游戏。启用日常领奖和启动后自动开始任务。",
           "name": "MaaEnd · 一键长草（PC 端）",
           "launcher_filename": "MaaEnd.exe",
           "launcher_globs": [
@@ -231,6 +246,8 @@
       "scripts": [
         {
           "id": "okww_daily",
+          "summary": "执行 ok-ww 列表里的第一个任务，适合把日常一条龙放在首位。",
+          "first_step": "在 ok-ww 把日常任务移到第一项，并选择完成后关闭游戏。",
           "name": "ok-ww · 日常一条龙",
           "launcher_filename": "ok-ww.exe",
           "launcher_globs": [
@@ -255,7 +272,7 @@
           "setup_checklist": [
             "在 ok-ww 任务列表中将「日常一条龙」放在第 1 项（对应 -t 1）",
             "在 ok-ww 设置中开启任务完成后关闭游戏（便于串行切换）",
-            "安装路径建议纯英文；杀毒软件加入白名单"
+            "确认已安装并能独立启动脚本"
           ],
           "notes": "命令行 -t 1 -e：执行第 1 个任务并退出助手。"
         }
@@ -270,6 +287,8 @@
       "scripts": [
         {
           "id": "m9a_cli",
+          "summary": "用 MaaPiCli 执行 M9A 已保存的模拟器日常队列。",
+          "first_step": "先在图形界面设置模拟器连接和日常任务，保存配置并安排结束时关闭游戏。请选择 M9A 目录内的程序。",
           "name": "M9A · MaaPiCli 一键日常",
           "launcher_filename": "MaaPiCli.exe",
           "launcher_globs": [

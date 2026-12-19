@@ -2,6 +2,7 @@
 """帮助页:QTextBrowser 富文本排版(章节标题/彩色强调/可点链接),主题切换时 refresh() 重刷。"""
 from PySide6.QtWidgets import QLabel, QTextBrowser, QVBoxLayout, QWidget
 
+import preset_catalog as pc
 from ui_qt import theme
 
 
@@ -10,7 +11,7 @@ def _esc(text):
 
 
 def _help_html(t):
-    """按当前主题生成帮助正文 HTML(内容与旧版 HELP_TEXT 一致,仅换排版)。"""
+    """从向导共用的预设生成帮助，保持程序名和链接一致。"""
     fg, sub, ok, warn = t["fg"], t["sub"], t["ok"], t["warn"]
     accent, link, line = t["accent"], t["log_blue"], t["line"]
 
@@ -35,21 +36,18 @@ def _help_html(t):
         return '<a href="%s" style="color:%s;">%s</a>' % (url, link, label or _esc(url))
 
     out = []
-    out.append(h("【免责声明】（使用前必读）"))
-    out.append(p("本工具仅为本地「排队启动」第三方开源脚本，不是任何游戏官方产品。"))
-    out.append(li("不读取/修改游戏内存，不分发第三方脚本 exe，需自行从官方渠道下载。"))
-    out.append(li("第三方脚本可能违反游戏用户协议，存在封号等风险，由您自行承担。"))
-    out.append(li("本工具按「现状」提供，作者不对账号损失等后果负责。"))
-    out.append(li("完整声明见程序目录 " + mono("DISCLAIMER.md")))
-
-    out.append(h("这是什么？"))
-    out.append(p("把多个游戏的自动脚本「排队」运行：一次只跑一个，跑完并关闭后自动启动下一个。"))
-    out.append(p("适合配置较低、内存有限的电脑挂机。"))
-
-    out.append(h("三步上手"))
-    out.append(p("1）在「主页」点每行右侧的开关，决定要不要跑。"))
-    out.append(p("2）拖动每行左侧「≡」，或用 ▲ ▼ 调整运行先后顺序。"))
-    out.append(p("3）点「▶ 开始今日挂机」，剩下交给电脑。"))
+    out.append(h("第一次使用"))
+    out.append(p("把已经装好的游戏助手加入队列，按顺序执行日常。游戏、账号登录和日常内容由你在各自的助手里配置。"))
+    out.append(li("准备好脚本。展开「部署向导」里的游戏卡片，从项目发布页下载安装，先独立运行一次。"))
+    out.append(li("选择文件。以原神为例，选 " + mono("BetterGI.exe") + "。多款助手放在一起时，点「扫描文件夹」选择上级目录。"))
+    out.append(li("核对路径。多个版本需手动选定。只勾选想用的助手，点「确认导入」。导入本身不会修改外部脚本。"))
+    out.append(li("检查配置。展开卡片查看待办。关闭对应脚本后可用「一键配置」调整启动或退出设置，再点「重新检查」。"))
+    out.append(li("单独试跑。在主页只打开一款，点「开始今日挂机」，检查日志中的领奖和退出情况。通过后再安排每日定时。"))
+    out.append(dim("仅使用你信任的程序。第三方脚本可能违反游戏用户协议，存在账号风险。完整说明见 DISCLAIMER.md。"))
+    out.append(h("找不到文件或脚本搬家了？"))
+    out.append(p("「自动查找」会检查常见路径和本机磁盘。没有找到时，用「选择文件」直接指定下方对应的程序。"))
+    out.append(p("旧路径失效时点「修复路径」。原路径仍可用时，展开卡片点「更换路径」。自定义日志路径会保留，请核对是否需要调整。"))
+    out.append(p("列表外的游戏可用「自定义脚本」。要为同一款助手添加第二套任务，请用主页的「添加游戏」。"))
 
     out.append(h("运行日志"))
     out.append(li("拖动游戏队列与日志之间的分隔条，可自由调整日志高度。"))
@@ -58,9 +56,10 @@ def _help_html(t):
                   "设置页可调整保留时长：最近一周 / 最近一个月 / 不清理。" % mono("logs\\YYYY-MM-DD.md")))
     out.append(li("「历史」可在软件内按天回顾过去的运行日志。"))
     out.append(li("向上滚动会暂停自动跟随，点「跟随最新」即可恢复。"))
-    out.append(li("支持复制、清空和导出；界面最多保留最近 10000 行。"))
+    out.append(li("支持复制、清空和导出；界面最多保留最近 2000 行。"))
 
     out.append(h("定时任务（每天到点自动开始）"))
+    out.append(li("开机自启动可让助手在登录 Windows 后驻留托盘。每日运行需另行开启，已错过的任务请手动补跑。"))
     out.append(p("设置页 →「定时任务」：开启后设定每天几点开始、倒计时多少秒。"))
     out.append(p("定时默认运行全部游戏。也可在该分区自选游戏并点击「应用」。"
                  "主页勾选用于手动运行。"))
@@ -92,41 +91,21 @@ def _help_html(t):
     out.append(li("到点弹倒计时确认框时，如果窗口正藏在托盘里，会自动带回前台。"))
     out.append(li("想让 X 直接退出程序：设置 → 外观 →「关闭主窗口时」选「退出程序」。"))
 
-    out.append(h("添加游戏（推荐）"))
-    out.append(p("点「＋ 添加游戏」→ 选游戏与脚本 → 路径自动探测 → 勾选脚本侧待办 → 保存。"))
-    out.append(p("若列表为空，首次打开可「一键导入四套默认游戏」。"))
-
-    out.append(h("已适配脚本 · 官方下载"))
-    out.append(dim("以下链接均为各项目官方发布页，请自行辨别版本与安全："))
-    games = [
-        ("原神 · BetterGI（一条龙）",
-         "https://github.com/babalae/better-genshin-impact/releases",
-         "https://www.bettergi.com/"),
-        ("崩铁 · March7th Assistant",
-         "https://github.com/moesnow/March7thAssistant/releases",
-         "https://m7a.top/"),
-        ("绝区零 · OneDragon",
-         "https://github.com/OneDragon-Anything/ZenlessZoneZero-OneDragon/releases",
-         "https://one-dragon.com/zzz/zh/home.html"),
-        ("明日方舟 · MAA",
-         "https://github.com/MaaAssistantArknights/MaaAssistantArknights/releases",
-         "https://docs.maa.plus/"),
-        ("明日方舟：终末地 · MaaEnd（PC 端）",
-         "https://github.com/MaaXYZ/MaaEnd/releases", None),
-        ("鸣潮 · ok-ww（-t 1 -e 日常一条龙）",
-         "https://github.com/ok-oldking/ok-wuthering-waves/releases", None),
-        ("重返未来1999 · M9A（MaaPiCli -d）",
-         "https://github.com/MAA1999/M9A/releases",
-         "https://1999.fan/zh_cn/"),
-    ]
-    for name, dl, doc in games:
-        link_line = a(dl, "官方下载")
-        if doc:
-            link_line += "　·　" + a(doc, "使用文档")
-        out.append(li("<b>%s</b>　%s" % (name, link_line)))
-    out.append(dim("终末地注意：MaaEnd 自身启动游戏有 bug，请在编辑页「高级选项 → 前置程序」"
-                   "填游戏本体 Endfield.exe，助手会先开游戏、等几十秒再启动 MaaEnd。"))
-    out.append(li("鸣潮：请下载 setup.exe 安装包，勿下 Source code。"))
+    out.append(h("每款游戏该选哪个程序？"))
+    try:
+        games = pc.list_games()
+    except (OSError, ValueError):
+        games = []
+        out.append(dim("未能读取预设，请检查安装包中的 presets/catalog.json。"))
+    for game in games:
+        for script in game.get("scripts", []):
+            title = _esc(game["name"] + " · " + script["name"])
+            out.append(p("<b>%s</b>　%s" % (title, mono(script["launcher_filename"]))))
+            out.append(li(_esc(script.get("summary", ""))))
+            out.append(li(_esc(script.get("first_step", ""))))
+            links = [a(game[k], label) for k, label in
+                     (("download_url", "项目下载页"), ("doc_url", "使用文档")) if game.get(k)]
+            out.append(dim("　·　".join(links)))
 
     out.append(h("暂未接入串行 · 有知名脚本但无法稳定「跑完退出」"))
     out.append(li("碧蓝航线 Alas — 7×24 调度 + Python 环境，无简单 one-shot CLI　"
@@ -173,7 +152,13 @@ class HelpPage(QWidget):
 
         self._title = QLabel("使用帮助")
         self._title.setFont(theme.font_display(s, 21, True))
-        root.addWidget(self._title)
+        from PySide6.QtWidgets import QHBoxLayout, QPushButton
+        head = QHBoxLayout()
+        head.addWidget(self._title, 1)
+        start = QPushButton("打开部署向导")
+        start.clicked.connect(lambda: main.go("first_run"))
+        head.addWidget(start)
+        root.addLayout(head)
 
         # 只读富文本框:章节排版 + 可点链接,随主题在 refresh() 重刷
         self._box = QTextBrowser()

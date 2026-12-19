@@ -507,8 +507,16 @@ class EditPage(QWidget):
                for path in cleanup_paths):
             dlg.showwarning(self, "提示", "收尾清单请填写完整的 EXE 路径。")
             return
+        launcher = self.e_launcher.text().strip().strip('"')
+        if launcher and launcher != p.get("launcher") and p.get("preset_id"):
+            import preset_catalog as pc
+            from ui_qt.import_flow import with_launcher
+            _, script = pc.find_script_by_preset_id(pc.load_catalog(), p["preset_id"])
+            if script and self.e_log_file.text().strip() == (p.get("log_file") or ""):
+                migrated = with_launcher(p, script, launcher)
+                self.e_log_file.setText(migrated.get("log_file") or "")
         p["name"] = name
-        p["launcher"] = self.e_launcher.text().strip().strip('"')
+        p["launcher"] = launcher
         p["args"] = self.e_args.text().split()
         p["pre_launcher"] = self.e_pre.text().strip().strip('"')
         p["pre_args"] = self.e_pre_args.text().split()

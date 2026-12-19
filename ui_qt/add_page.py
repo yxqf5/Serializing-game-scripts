@@ -59,7 +59,7 @@ class AddPage(QWidget):
         head.addStretch(1)
         head.addWidget(self._chip("粘贴填充", self._open_quick_fill))
 
-        hint = QLabel("选择游戏与脚本；切换选项时仅快速检测，「重新探测」深度搜索最多 10 秒。")
+        hint = QLabel("单独添加一款脚本，或到「部署向导」扫描文件夹批量导入。")
         hint.setFont(theme.font(s, 10))
         hint.setStyleSheet("color: %s;" % t["sub"])
         root.addWidget(hint)
@@ -89,6 +89,7 @@ class AddPage(QWidget):
         prow = QHBoxLayout(pf)
         prow.setContentsMargins(0, 0, 0, 0)
         self._path_edit = QLineEdit()
+        self._path_edit.textEdited.connect(self._invalidate_scan)
         prow.addWidget(self._path_edit, 1)
         prow.addWidget(self._chip("重新探测", lambda: self._rescan(False)))
         prow.addWidget(self._chip("浏览…", self._browse))
@@ -257,7 +258,11 @@ class AddPage(QWidget):
         return scripts[0] if scripts else None
 
     # ---------------- 下拉联动 ----------------
+    def _invalidate_scan(self, *_):
+        self._scan_token += 1
+
     def _on_game_change(self, *_):
+        self._invalidate_scan()
         game = self._selected_game()
         if not game:
             return
@@ -276,6 +281,7 @@ class AddPage(QWidget):
         self._on_script_change()
 
     def _on_script_change(self, *_):
+        self._invalidate_scan()
         # 重建待办勾选
         while self._check_v.count():
             item = self._check_v.takeAt(0)
@@ -286,6 +292,9 @@ class AddPage(QWidget):
         script = self._selected_script()
         if not script:
             return
+        self._path_label.setText("请选择助手程序  ·  " + script.get("launcher_filename", ""))
+        if script.get("summary"):
+            self._check_v.addWidget(self._hint_label(script["summary"] + " " + script["first_step"]))
         self._rescan(quick=True)
         items = script.get("setup_checklist") or []
         if items:
@@ -353,8 +362,7 @@ class AddPage(QWidget):
                 self._set_status("未找到，请点「浏览…」或「重新探测」", "warn")
             return
 
-        # 有结果:把第一个填入输入框
-        self._path_edit.setText(candidates[0])
+        self._path_edit.setText(candidates[0] if n == 1 else "")
 
         if n == 1:
             labels = {
@@ -368,11 +376,11 @@ class AddPage(QWidget):
             self._set_status(msg, "ok")
             return
 
-        # 多候选:第一个默认已填,其余在列表里让用户挑
+        # 有多个安装目录时由用户决定。
         prefix = "找到 %d 个可能路径，" % n
         if timed_out:
             prefix += "（搜索超时中止）"
-        self._set_status(prefix + "已默认使用第 1 个；如果不对可点下方列表切换或「浏览…」。", "ok")
+        self._set_status(prefix + "请在下方选择平时使用的版本。", "ok")
 
     def _fill_candidates(self, paths):
         self._candidates.clear()
@@ -400,6 +408,7 @@ class AddPage(QWidget):
             self, "选择脚本/启动器程序", "",
             "可执行程序 (*.exe);;所有文件 (*.*)")
         if path:
+            self._invalidate_scan()
             self._path_edit.setText(os.path.normpath(path))
             self._set_status("手动选择", "ok")
 
@@ -467,9 +476,15 @@ class AddPage(QWidget):
             dlg.showwarning(self, "提示", "请选择游戏与脚本。")
             return
         launcher = self._path_edit.text().strip().strip('"')
-        if script.get("id") != "manual" and (not launcher or not os.path.isfile(launcher)):
-            if not dlg.askyesno(self, "路径无效",
-                                "找不到有效的启动器路径，保存后运行时会被跳过。\n仍要保存吗？"):
+        if script.get("id") != "manual":
+            from ui_qt.import_flow import check_launcher, existing_plugin
+            try:
+                check_launcher(script, launcher)
+            except ValueError as exc:
+                dlg.showwarning(self, "检查路径", str(exc))
+                return
+            if existing_plugin(self.main.plugins, game) and not dlg.askyesno(
+                    self, "已有同款助手", "该游戏已有配置，继续将新增一个独立任务。仍要添加吗？"):
                 return
         done = [item for item, var in self._check_vars if var.isChecked()]
         plugin = pc.build_plugin(game, script, launcher, checklist_done=done)

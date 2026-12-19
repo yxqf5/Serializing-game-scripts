@@ -248,7 +248,7 @@ class SettingsPage(QWidget):
 
         # ---- 03 助手路径 ----
         sec = self._section(root, "path", "03", "助手安装根目录",
-                            "自动搜索启动器时优先扫描这个目录（部署向导里也可以设置）；"
+                            "自动搜索启动器时优先扫描这个目录。"
                             "留空则扫描所有固定硬盘的常见位置。")
         srow = QHBoxLayout()
         srow.setSpacing(8)

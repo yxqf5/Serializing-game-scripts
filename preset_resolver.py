@@ -203,3 +203,46 @@ def update_path_cache(settings, preset_script_id, path):
     elif preset_script_id in cache:
         del cache[preset_script_id]
     return settings
+
+
+def scan_installations(scripts, roots, settings=None, timeout_sec=SCAN_TIMEOUT_SEC):
+    """一次遍历查找所有预设。指定文件夹时不传 settings，限定在所选目录。"""
+    by_name = {s["launcher_filename"].casefold(): s["id"] for s in scripts}
+    found = {sid: [] for sid in by_name.values()}
+    seen = set()
+    deadline = _scan_deadline(timeout_sec)
+
+    def offer(path, sid):
+        path = os.path.normpath(path)
+        key = os.path.normcase(path)
+        if (key not in seen and by_name.get(os.path.basename(path).casefold()) == sid
+                and os.path.isfile(path)):
+            seen.add(key)
+            found[sid].append(path)
+
+    if settings is not None:
+        for script in scripts:
+            sid = script["id"]
+            cached = (settings.get("path_cache") or {}).get(sid)
+            for path in [cached, *script.get("launcher_hints", [])]:
+                if path:
+                    offer(path, sid)
+    skip = {"backup", "backups", ".git", ".venv", "__pycache__", "$recycle.bin",
+            "windows", "system volume information", "node_modules", "_internal"}
+    for root in roots:
+        depth = _max_depth_for_root(root)
+        for base, dirs, files in os.walk(root):
+            if deadline is not None and time.monotonic() >= deadline:
+                return found, True
+            rel = os.path.relpath(base, root)
+            if rel != "." and rel.count(os.sep) + 1 >= depth:
+                dirs.clear()
+            else:
+                dirs[:] = sorted(d for d in dirs if d.casefold() not in skip
+                                 and not os.path.islink(os.path.join(base, d))
+                                 and not getattr(os.path, "isjunction", lambda p: False)(os.path.join(base, d)))
+            for filename in files:
+                sid = by_name.get(filename.casefold())
+                if sid:
+                    offer(os.path.join(base, filename), sid)
+    return found, False

@@ -501,10 +501,9 @@ class HomePage(QWidget):
 
         if not self.main.plugins:
             self._queue_card.setVisible(False)
-            placeholder = QLabel("还没有任何游戏，点击「＋ 添加游戏」开始。")
+            placeholder = QPushButton("打开部署向导，导入第一款助手")
             placeholder.setFont(theme.font(settings, 11))
-            placeholder.setStyleSheet("color:%s;" % self._theme()["sub"])
-            placeholder.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+            placeholder.clicked.connect(lambda: self.main.go("first_run"))
             self._placeholder = placeholder
             self._body_lay.insertWidget(0, placeholder)
         else:
