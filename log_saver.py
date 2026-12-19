@@ -29,6 +29,7 @@ _RESULT_LABELS = {
     "failed": "启动失败",
     "skipped": "已跳过",
     "timeout": "超时结束",
+    "cleanup_failed": "进程清理异常",
 }
 _TASK_MARKS = {"completed": "✅", "incomplete": "❌", "unknown": "⚠️",
                "skipped": "⏭", "failed": "❌", "stopped": "⏹"}
@@ -73,16 +74,24 @@ def build_run_markdown(record_no, start_dt, end_dt, result, tasks, lines):
     参数：
       record_no 今天第几次运行（从 1 开始）
       start_dt / end_dt  datetime，只取时间部分展示
-      result     运行结果：completed / stopped / failed / skipped
+      result     运行结果：completed / partial / stopped / failed / skipped
       tasks      [(游戏名, 结果), ...]，按执行顺序
       lines      完整日志行列表（保持界面显示顺序）
     """
+    # 旧调用方可能仍把“队列流程结束”当作 completed；标题不能与下面
+    # 的任务明细矛盾。未知结果也不能算“全部完成”。
+    if result == "completed" and any(row[1] != "completed" for row in tasks):
+        result = "partial"
+    result_label = _RESULT_LABELS.get(result, result)
+    if result == "partial" and tasks and all(
+            row[1] in ("completed", "unknown") for row in tasks):
+        result_label = "完成情况未确认"
     out = []
     out.append("## 运行记录 · 第 %d 次 · %s → %s · %s" % (
         record_no,
         start_dt.strftime("%H:%M:%S"),
         end_dt.strftime("%H:%M:%S"),
-        _RESULT_LABELS.get(result, result),
+        result_label,
     ))
     out.append("")
     out.append("### 摘要")
@@ -90,9 +99,15 @@ def build_run_markdown(record_no, start_dt, end_dt, result, tasks, lines):
     total = len(tasks)
     if total:
         done = sum(1 for t in tasks if t[1] == "completed")
-        out.append("- 共 %d 个游戏，完成 %d 个%s" % (
-            total, done,
-            "" if done == total else "，%d 个未完成" % (total - done)))
+        incomplete = sum(1 for t in tasks if t[1] in
+                         ("incomplete", "skipped", "failed"))
+        unknown = total - done - incomplete
+        counts = ["共 %d 个游戏" % total, "完成 %d 个" % done]
+        if incomplete:
+            counts.append("%d 个未完成" % incomplete)
+        if unknown:
+            counts.append("%d 个未能确认" % unknown)
+        out.append("- " + "，".join(counts))
         for row in tasks:
             name, r = row[0], row[1]
             # 3 元组行带 📦 领取资源短文本（reward_patterns 提取），2 元组兼容旧调用

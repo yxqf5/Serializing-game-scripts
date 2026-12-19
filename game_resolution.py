@@ -33,6 +33,7 @@ except ImportError:   # 非 Windows:降级为不可用
     winreg = None
 
 from app_paths import data_dir
+from recovery_state import write_json
 
 # CN 客户端在前,国际服兜底
 GAME_KEYS = ("Software\\miHoYo\\原神",
@@ -98,12 +99,8 @@ def _read_state():
 
 
 def _write_state(original, target):
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"w": int(original[0]), "h": int(original[1]),
-                       "tw": int(target[0]), "th": int(target[1])}, f)
-    except Exception:
-        pass
+    return write_json(STATE_FILE, {"w": int(original[0]), "h": int(original[1]),
+                                   "tw": int(target[0]), "th": int(target[1])})
 
 
 def _clear_state():
@@ -126,18 +123,29 @@ def sync(w, h, game_running=False):
         return (False, None, "")
     if game_running:
         return (False, None, "原神正在运行，跳过游戏分辨率同步")
-    if _read_state():
-        restore_pending()
+    pending = _read_state()
+    if pending:
+        restored, msg = restore_pending()
+        if not restored and _read_state():
+            return (False, None, msg or "原神分辨率恢复失败，已取消同步")
+    elif os.path.exists(STATE_FILE):
+        return (False, None, "原神分辨率恢复记录损坏，已取消同步")
     found = _read_wh()
     if not found:
         return (False, None, "")
     path, cw, ch = found
     if (cw, ch) == (int(w), int(h)):
-        _clear_state()
         return (False, None, "")
+    if not _write_state((cw, ch), (int(w), int(h))):
+        return (False, None, "无法保存原神分辨率恢复记录，已取消同步")
     if not _write_wh(path, w, h):
-        return (False, None, "")
-    _write_state((cw, ch), (int(w), int(h)))
+        current = _read_wh()
+        if current and (current[1], current[2]) != (cw, ch):
+            _write_wh(path, cw, ch)
+        current = _read_wh()
+        if current and (current[1], current[2]) == (cw, ch):
+            _clear_state()
+        return (False, None, "原神分辨率写入失败；已尝试恢复原值，必要时下次启动重试")
     return (True, (cw, ch),
             "已把原神分辨率从 %dx%d 暂改为 %dx%d（结束后自动还原），"
             "避免游戏启动时把桌面顶回非 16:9" % (cw, ch, w, h))
@@ -157,10 +165,13 @@ def restore_pending():
     original, target = state
     found = _read_wh()
     if not found:
-        _clear_state()
-        return (False, "")
+        return (False, "无法读取原神分辨率，已保留恢复记录")
     path, cw, ch = found
-    if target and (cw, ch) != (int(target[0]), int(target[1])):
+    if (cw, ch) == original:
+        _clear_state()
+        return (True, "原神分辨率已是原值，已清除恢复记录")
+    if target and not all(current in (before, after) for current, before, after
+                          in zip((cw, ch), original, target)):
         _clear_state()
         return (False, "")
     if _write_wh(path, original[0], original[1]):
@@ -177,8 +188,7 @@ def restore_original(original, synced_wh=None):
     """
     found = _read_wh()
     if not found:
-        _clear_state()
-        return (False, "")
+        return (False, "无法读取原神分辨率，已保留恢复记录")
     path, cw, ch = found
     if synced_wh and (cw, ch) != (int(synced_wh[0]), int(synced_wh[1])):
         _clear_state()

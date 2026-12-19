@@ -89,13 +89,13 @@ class TestInputIdleAndDisplayOff(unittest.TestCase):
             pc.os.name = orig
 
     def test_video_idle_timeout_sec(self):
-        # Windows 上应返回 int(秒,0=从不);本机电源计划为 300 秒。
+        # Windows 上应返回 int(秒,0=从不);不假设本机电源计划的具体值。
         # 非 Windows 返回 None。只验证类型,不锁定具体机器的配置值。
         v = pc.video_idle_timeout_sec()
         self.assertTrue(v is None or (isinstance(v, int) and v >= 0))
         if os.name == "nt" and pc.ctypes is not None:
             self.assertIsNotNone(v)
-            self.assertGreater(v, 0)
+            self.assertGreaterEqual(v, 0)
 
 
 class TestWakeTimer(unittest.TestCase):

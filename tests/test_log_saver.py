@@ -34,7 +34,7 @@ class TestBuildMarkdown(unittest.TestCase):
             1, start, end, "completed",
             [("原神", "completed"), ("崩铁", "skipped")],
             ["[08:12:33] 开始串行执行，共 2 个游戏。", "    结果行"])
-        self.assertIn("## 运行记录 · 第 1 次 · 08:12:33 → 08:47:02 · 全部完成", md)
+        self.assertIn("## 运行记录 · 第 1 次 · 08:12:33 → 08:47:02 · 部分未完成", md)
         self.assertIn("### 摘要", md)
         self.assertIn("- 共 2 个游戏，完成 1 个，1 个未完成", md)
         self.assertIn("- ✅ 原神", md)
@@ -63,6 +63,15 @@ class TestBuildMarkdown(unittest.TestCase):
         self.assertIn("- ❌ 终末地\n", md)
         self.assertNotIn("终末地　📦", md)
         self.assertIn("- ✅ 绝区零\n", md)
+        self.assertIn("部分未完成", md)
+
+    def test_unknown_task_does_not_create_all_completed_record(self):
+        now = datetime.datetime(2026, 8, 13, 5, 0)
+        md = ls.build_run_markdown(
+            1, now, now, "completed", [("并行任务", "unknown")], ["任务已结束"])
+        self.assertIn("· 完成情况未确认", md.splitlines()[0])
+        self.assertIn("- 共 1 个游戏，完成 0 个，1 个未能确认", md)
+        self.assertNotIn("全部完成", md)
 
 
 class TestAppendAndCleanup(unittest.TestCase):

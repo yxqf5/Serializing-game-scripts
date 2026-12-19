@@ -129,12 +129,47 @@ class TestOrchestration(unittest.TestCase):
             display_ctrl.current_resolution = orig
             display_ctrl.set_resolution = setres
 
+    def test_state_is_durable_before_display_changes(self):
+        original_current = display_ctrl.current_resolution
+        original_set = display_ctrl.set_resolution
+        try:
+            display_ctrl.current_resolution = lambda: (2560, 1600)
+
+            def change(w, h):
+                with open(self.state_file, "r", encoding="utf-8") as handle:
+                    self.assertEqual(json.load(handle), {"w": 2560, "h": 1600})
+                return (True, "ok")
+
+            display_ctrl.set_resolution = change
+            self.assertTrue(display_ctrl.apply_for_run(1920, 1080)[0])
+        finally:
+            display_ctrl.current_resolution = original_current
+            display_ctrl.set_resolution = original_set
+
+    def test_state_write_failure_never_changes_display(self):
+        original_current = display_ctrl.current_resolution
+        original_set = display_ctrl.set_resolution
+        original_write = display_ctrl._write_state
+        try:
+            display_ctrl.current_resolution = lambda: (2560, 1600)
+            display_ctrl._write_state = lambda w, h: False
+            display_ctrl.set_resolution = lambda w, h: self.fail("记录失败后不得切换显示器")
+            changed, msg = display_ctrl.apply_for_run(1920, 1080)
+            self.assertFalse(changed)
+            self.assertIn("记录", msg)
+        finally:
+            display_ctrl.current_resolution = original_current
+            display_ctrl.set_resolution = original_set
+            display_ctrl._write_state = original_write
+
     def test_restore_roundtrip(self):
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump({"w": 2560, "h": 1600}, f)
         calls = []
         setres = display_ctrl.set_resolution
+        current = display_ctrl.current_resolution
         try:
+            display_ctrl.current_resolution = lambda: (1920, 1080)
             def fake_set(w, h):
                 calls.append((w, h))
                 return (True, "ok")
@@ -148,18 +183,36 @@ class TestOrchestration(unittest.TestCase):
             self.assertFalse(done2)
         finally:
             display_ctrl.set_resolution = setres
+            display_ctrl.current_resolution = current
 
     def test_restore_failure_keeps_state(self):
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump({"w": 2560, "h": 1600}, f)
         setres = display_ctrl.set_resolution
+        current = display_ctrl.current_resolution
         try:
+            display_ctrl.current_resolution = lambda: (1920, 1080)
             display_ctrl.set_resolution = lambda w, h: (False, "切换失败")
             done, msg = display_ctrl.restore_if_needed()
             self.assertFalse(done)
             self.assertTrue(os.path.exists(self.state_file))   # 失败保留,下次启动重试
         finally:
             display_ctrl.set_resolution = setres
+            display_ctrl.current_resolution = current
+
+    def test_crash_after_state_write_before_switch_needs_no_display_change(self):
+        with open(self.state_file, "w", encoding="utf-8") as handle:
+            json.dump({"w": 2560, "h": 1600}, handle)
+        current = display_ctrl.current_resolution
+        change = display_ctrl.set_resolution
+        try:
+            display_ctrl.current_resolution = lambda: (2560, 1600)
+            display_ctrl.set_resolution = lambda w, h: self.fail("已是原值，无须再切换")
+            self.assertTrue(display_ctrl.restore_if_needed()[0])
+            self.assertFalse(os.path.exists(self.state_file))
+        finally:
+            display_ctrl.current_resolution = current
+            display_ctrl.set_resolution = change
 
     def test_apply_restores_pending_first(self):
         """存在未恢复状态时,先恢复旧原始值再切换新的。"""
@@ -168,11 +221,13 @@ class TestOrchestration(unittest.TestCase):
         orig = display_ctrl.current_resolution
         setres = display_ctrl.set_resolution
         try:
-            display_ctrl.current_resolution = lambda: (2560, 1600)
+            screen = [1680, 1050]
+            display_ctrl.current_resolution = lambda: tuple(screen)
             calls = []
 
             def fake_set(w, h):
                 calls.append((w, h))
+                screen[:] = (w, h)
                 return (True, "ok")
 
             display_ctrl.set_resolution = fake_set
@@ -201,8 +256,8 @@ class TestOrchestration(unittest.TestCase):
             display_ctrl.current_resolution = orig
             display_ctrl.set_resolution = setres
 
-    def test_apply_restore_failure_keeps_pending_on_switch(self):
-        """恢复失败但本次切换成功:state 保留原始值,不被当前分辨率覆盖。"""
+    def test_apply_restore_failure_stops_new_switch(self):
+        """旧恢复失败时不得再切换，原始值仍留待下次启动恢复。"""
         with open(self.state_file, "w", encoding="utf-8") as f:
             json.dump({"w": 2560, "h": 1600}, f)
         orig = display_ctrl.current_resolution
@@ -215,12 +270,12 @@ class TestOrchestration(unittest.TestCase):
                 calls.append((w, h))
                 if (w, h) == (2560, 1600):   # 恢复旧原始值失败
                     return (False, "切换失败")
-                return (True, "ok")          # 本次切换目标分辨率成功
+                return (True, "ok")
 
             display_ctrl.set_resolution = fake_set
             ok, _ = display_ctrl.apply_for_run(1680, 1050)
-            self.assertTrue(ok)
-            self.assertEqual(calls, [(2560, 1600), (1680, 1050)])
+            self.assertFalse(ok)
+            self.assertEqual(calls, [(2560, 1600)])
             with open(self.state_file, "r", encoding="utf-8") as f:
                 self.assertEqual(json.load(f), {"w": 2560, "h": 1600})   # 原始值未被覆盖
         finally:

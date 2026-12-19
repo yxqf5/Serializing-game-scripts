@@ -71,8 +71,8 @@ class TestGlassParams(unittest.TestCase):
 
     def test_glass_params_defaults_and_coercion(self):
         gp = self.glass.glass_params({})
-        self.assertEqual(gp["blur"], 10.0)
-        self.assertEqual(gp["wp"], "极光")
+        self.assertEqual(gp["blur"], 12.0)
+        self.assertEqual(gp["wp"], "落日金")
         gp = self.glass.glass_params({"glass": {"blur": "99", "saturate": 5,
                                                 "wp": "不存在"}})
         self.assertEqual(gp["blur"], 24.0)      # clamp 到上限
@@ -102,6 +102,36 @@ class TestGlassParams(unittest.TestCase):
         mat = self.glass.material(panel, 12)
         self.assertEqual(mat.width(), int(260 * 0.5))
         self.assertEqual(panel._glass_mat_key[1], self.glass._VERSION)
+
+    def test_refraction_is_edge_localised(self):
+        """折射增强时边缘变化应显著大于中心，避免旧版全域拉伸塑料感。"""
+        base = {"theme": "液态玻璃", "glass": {
+            "wp": "极光", "animated": False, "magnify": 0.0,
+            "aberration": 0.0}}
+        lens = {"theme": "液态玻璃", "glass": {
+            "wp": "极光", "animated": False, "magnify": 0.6,
+            "aberration": 0.0}}
+        p0 = QWidget(self.host)
+        p1 = QWidget(self.host)
+        for panel, settings in ((p0, base), (p1, lens)):
+            panel._settings = settings
+            panel.setGeometry(80, 80, 400, 220)
+        self.host.show()
+        self.app.processEvents()
+        a = self.glass.material(p0, 20).toImage()
+        b = self.glass.material(p1, 20).toImage()
+
+        import numpy as np
+        aa = self.glass._qimage_to_np(a)[..., :3]
+        bb = self.glass._qimage_to_np(b)[..., :3]
+        diff = np.abs(aa - bb).mean(axis=2)
+        h, w = diff.shape
+        center = float(diff[h//3:2*h//3, w//3:2*w//3].mean())
+        band = max(2, min(h, w) // 12)
+        edge = float(np.concatenate((diff[:band].ravel(), diff[-band:].ravel(),
+                                     diff[:, :band].ravel(), diff[:, -band:].ravel())).mean())
+        self.assertLessEqual(center, 0.5)
+        self.assertGreater(edge, center + 0.15)
 
 
     def test_backdrop_shared_cache_and_softening(self):
@@ -150,7 +180,7 @@ class TestGlassParams(unittest.TestCase):
     def test_wallpaper_no_hard_edges(self):
         import numpy as np
         from PySide6.QtCore import QSize
-        for wp in ("极光", "落日金", "青雾"):
+        for wp in ("极光", "青雾"):
             s = {"theme": "液态玻璃", "glass": {"wp": wp}}
             self.glass._CACHE.clear()
             img = self.glass.wallpaper(QSize(400, 300), 1.0, settings=s).toImage()
@@ -159,6 +189,16 @@ class TestGlassParams(unittest.TestCase):
             dy = np.abs(np.diff(lum, axis=0))           # 垂直梯度
             self.assertLess(float(dy.max()), 12.0,
                             "%s 存在硬边(最大行间亮度跳变 %.1f)" % (wp, float(dy.max())))
+
+    def test_sculpted_wallpaper_is_bundled_and_has_structure(self):
+        from PySide6.QtCore import QSize
+        s = {"theme": "液态玻璃", "glass": {"wp": "落日金", "animated": False}}
+        img = self.glass.wallpaper(QSize(640, 360), 1.0, settings=s).toImage()
+        self.assertEqual((img.width(), img.height()), (640, 360))
+        # 丰富的局部纹理是玻璃折射可见的前提，纯渐变无法达到。
+        samples = [img.pixelColor(x, y).getRgb()[:3]
+                   for x, y in ((80, 70), (560, 70), (80, 285), (560, 285))]
+        self.assertGreater(len(set(samples)), 3)
 
     def test_new_keys_clamped(self):
         gp = self.glass.glass_params({"glass": {"opacity": 0.05, "fresnel": 9,
@@ -180,6 +220,18 @@ class TestGlassParams(unittest.TestCase):
         img = pm.toImage()
         self.assertEqual(img.pixelColor(10, 10).name().lower(), "#336699")
         self.assertEqual(img.pixelColor(280, 180).name().lower(), "#336699")
+
+    def test_old_optical_settings_reset_but_background_is_preserved(self):
+        settings = {"glass": {"blur": 24, "magnify": 0.6,
+                              "aberration": 0.3, "fresnel": 2.0,
+                              "wp": "图片", "custom": "chosen.jpg",
+                              "animated": False}}
+        self.assertTrue(self.glass.migrate_glass_settings(settings))
+        self.assertEqual(settings["glass"]["blur"], 12.0)
+        self.assertEqual(settings["glass"]["wp"], "图片")
+        self.assertEqual(settings["glass"]["custom"], "chosen.jpg")
+        self.assertFalse(settings["glass"]["animated"])
+        self.assertFalse(self.glass.migrate_glass_settings(settings))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,8 @@
 # 用户运行时数据（含本机路径与配置）
 settings.json
+settings.json.tmp
+settings.json.apply-journal
+settings.json.apply-journal.lock
 plugins/
 logs/
 daily_state.json

@@ -49,6 +49,11 @@ class TestPresetCatalog(unittest.TestCase):
         self.assertEqual(p["preset_id"], "onedragon")
         self.assertIn("-o", p["args"])
         self.assertEqual(p["wait_mode"], "game")
+        self.assertTrue(p["adopt_detached_game"])
+        self.assertEqual(p["log_file"],
+                         os.path.join(os.path.dirname(r"E:\test\OneDragon-Launcher.exe"),
+                                      ".log/log.txt"))
+        self.assertEqual(p["daily_done_patterns"], s["daily_done_patterns"])
         self.assertFalse(p.get("parallel", True))
 
     def test_build_plugin_parallel_default(self):
@@ -62,6 +67,16 @@ class TestPresetCatalog(unittest.TestCase):
         s2 = pc.get_script(g2, "m9a_cli")
         p2 = pc.build_plugin(g2, s2, r"E:\test\MaaPiCli.exe", order=97)
         self.assertFalse(p2["parallel"])
+
+    def test_maaend_preset_enables_two_account_log_detection(self):
+        catalog = pc.load_catalog()
+        game = pc.get_game(catalog, "endfield")
+        script = pc.get_script(game, "maaend_gui")
+        launcher = os.path.join("E:\\", "MaaEnd", "MaaEnd.exe")
+        plugin = pc.build_plugin(game, script, launcher)
+        self.assertEqual(plugin["completion_mode"], "maaend_two_accounts")
+        self.assertEqual(plugin["log_file"],
+                         os.path.join(os.path.dirname(launcher), "debug/20*.log"))
 
     def test_pending_checklist_count(self):
         p = {"setup_checklist": ["a", "b"], "checklist_done": ["a"]}

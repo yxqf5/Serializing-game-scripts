@@ -8,8 +8,8 @@
    - 只统计游戏数等于日志中最大队列的记录,过滤掉只补跑一两个游戏的短记录。
    - 用户停止/启动失败/部分未完成的记录不代表正常耗时,不参与统计。
 2. 单个游戏(任务块)的成功耗时 → 该游戏的单任务超时预算
-   (resolve_task_budgets):「任务完成 · 已完成」的块才算成功;失败/卡死
-   的块不参与,避免把异常耗时当成正常水位。
+   (resolve_task_budgets):任务结论、每日完成证据一致且没有强制收尾才算成功；
+   同一天同一游戏的后续补跑不参与平均，避免短补跑拉低上限。
 
 设置键:settings.json 的 queue_timeout_min(整数分钟;0 = 不限制)。
 """
@@ -19,6 +19,7 @@ import re
 import datetime
 import statistics
 import threading
+import math
 
 import log_saver
 
@@ -203,19 +204,9 @@ def resolve_queue_timeout_min(settings, log_dir):
 
 # ---------- 单游戏(任务块)耗时统计 ----------
 
-# 参与统计的最近成功次数:太老的记录不能代表当前版本的游戏耗时
-TASK_WINDOW = 12
-# 成功样本少于该次数时不给预算(样本不足,宁可用宽松的旧兜底)
-TASK_MIN_SAMPLES = 3
-# 预算下限(分钟):正常几分钟的游戏也得给启动波动留余量
-TASK_MIN_BUDGET_MIN = 20
-# 预算上限(分钟):再慢的游戏超过 1.5 小时都按异常收尾(整轮还有总上限兜底)
-TASK_MAX_BUDGET_MIN = 90
-# 成功耗时超过中位数该倍数视为「拖尾异常」(日常早完成但没收尾被记成
-# 长耗时,如 March7th 2026-10-05~09 完成后不关游戏干等到上限)
-TASK_OUTLIER_RATIO = 3.0
-# 去拖尾后最慢成功之上再留的固定余量(分钟)
-TASK_TAIL_PAD_MIN = 15
+# 自动上限按每日首次任务尝试中的真实成功块平均耗时 × 1.5，向上取整。
+# 旧日志里有「已完成」但实际上强制超时的记录；收集阶段先剔除。
+TASK_BUDGET_FACTOR = 1.5
 
 # 任务块行(Runner 输出、log_saver 原样保存):
 #   串行: [HH:MM:SS] ========== (1/3) 游戏名 ==========
@@ -225,8 +216,11 @@ TASK_TAIL_PAD_MIN = 15
 # 结论行自身带游戏名,块归属按名字匹配——并行任务的行会与串行任务交错,
 # 单指针无法跟踪并发块(旧的 cur 指针会把 A 的耗时记到 B 头上)。
 _TASK_TS_RE = re.compile(r"\[(\d{2}:\d{2}:\d{2})\]")
-_TASK_DONE_NAME_RE = re.compile(r"\[任务完成\]\s*(.+?)\s*·")
-_TASK_FAIL_NAME_RE = re.compile(r"\[任务未完成\]\s*(.+?)\s*(?:·|$)")
+# 插件名本身常含「·」（如“绝区零 · OneDragon · 一条龙”）。
+# 必须以末尾状态词定位分隔符；只取第一个「·」会让标题与结论无法配对，
+# 从而把全部历史成功样本丢掉，单任务预算失效。
+_TASK_DONE_NAME_RE = re.compile(r"\[任务完成\]\s*(.+)\s*·\s*已完成(?:\s|$)")
+_TASK_FAIL_NAME_RE = re.compile(r"\[任务未完成\]\s*(.+)\s*·\s*未完成(?:\s|$)")
 
 
 def _task_header_name(line):
@@ -268,7 +262,8 @@ def collect_task_records(log_dir):
     任务预算的计时口径一致:含前置启动、等待启动、运行与收尾全过程)。
     没有结论行的块(用户中止/日志截断)丢弃;并行任务行带线程名前缀,
     时间戳不在行首,所以用搜索而非行首匹配。并行任务与串行任务的行会
-    交错,未决块按游戏名各自跟踪(pending dict),互不串块。
+    交错,未决块按游戏名各自跟踪(pending dict),互不串块。只有完成结论、
+    每日完成证据一致且没有强制收尾的任务才标记 ok。
     目录未变化时走指纹缓存,不再重复读盘解析。
     """
     return _cached_collect("task", log_dir, _collect_task_records_uncached)
@@ -277,15 +272,34 @@ def collect_task_records(log_dir):
 def _collect_task_records_uncached(log_dir):
     records = []
     for fname, text in _read_log_texts(log_dir):
-        pending = {}   # 游戏名 → 块起始 datetime
+        pending = {}   # 游戏名 → {start, daily, forced}
+        serial_active = None
         for line in text.splitlines():
+            if line.startswith("## 运行记录"):
+                # 同日多次运行的未收尾块不能向下一轮借完成证据。
+                pending = {}
+                serial_active = None
+                continue
+            owner = _task_line_owner(line, pending, serial_active)
+            if "[每日完成]" in line and owner is not None:
+                pending[owner]["daily"] = True
+            if "[警告]" in line and ("强制收尾" in line or
+                                  "等待游戏启动已超过" in line):
+                # 整轮总时长到点会同时强制结束所有未决任务；普通告警
+                # 按并行任务前缀或当前串行任务归属，避免串块。
+                targets = (list(pending) if "本次运行总时长" in line else
+                           [owner] if owner is not None else [])
+                for task_name in targets:
+                    pending[task_name]["forced"] = True
             ts = _TASK_TS_RE.search(line)
             if not ts:
                 continue
             t = datetime.datetime.strptime(ts.group(1), "%H:%M:%S")
             hdr = _task_header_name(line)
             if hdr:
-                pending[hdr] = t   # 同名旧块未收尾(中止/截断):新块覆盖
+                pending[hdr] = {"start": t, "daily": False, "forced": False}
+                if "⇉ [并行]" not in line:
+                    serial_active = hdr
                 continue
             task_name, ok = _task_conclusion_name(line)
             if task_name is None:
@@ -293,9 +307,12 @@ def _collect_task_records_uncached(log_dir):
             if not task_name and len(pending) == 1:
                 # 极旧格式结论行没带名字:唯一未决块兜底
                 task_name = next(iter(pending))
-            start = pending.pop(task_name, None)
-            if start is None:
+            state = pending.pop(task_name, None)
+            if state is None:
                 continue
+            if task_name == serial_active:
+                serial_active = None
+            start = state["start"]
             end = t
             if end < start:  # 任务块跨午夜
                 end += datetime.timedelta(days=1)
@@ -303,46 +320,48 @@ def _collect_task_records_uncached(log_dir):
                 "date": fname[:10],
                 "name": task_name,
                 "minutes": (end - start).total_seconds() / 60.0,
-                "ok": ok,
+                "ok": bool(ok and state["daily"] and not state["forced"]),
             })
     return records
 
 
+def _task_line_owner(line, pending, serial_active):
+    """给日志证据归属任务；并行前缀优先，无前缀归当前串行任务。"""
+    for name in pending:
+        if line.startswith("[%s] " % name):
+            return name
+    if serial_active in pending:
+        return serial_active
+    if len(pending) == 1:
+        return next(iter(pending))
+    return None
+
+
 def task_success_minutes(records):
-    """任务记录 → {游戏名: [成功耗时(分钟), ...]}(按时间升序)。"""
+    """任务记录 → 每个游戏每日首次尝试的成功耗时；同日补跑不计。"""
     out = {}
+    seen_days = set()
     for r in records:
+        key = (r["name"], r["date"])
+        if key in seen_days:
+            continue
+        seen_days.add(key)
         if r.get("ok"):
             out.setdefault(r["name"], []).append(r["minutes"])
     return out
 
 
 def suggest_task_budget_min(minutes):
-    """一个游戏的最近成功耗时列表 → 单任务超时预算(分钟);样本不足返回 None。
-
-    口径:取最近 TASK_WINDOW 次成功;先剔除超过中位数 TASK_OUTLIER_RATIO
-    倍的拖尾样本(完成但没收尾的长记录,不代表真实任务时长),再按
-    max(平均×2, 最慢+TASK_TAIL_PAD_MIN) 给出,夹在 [20, 90] 分钟。
-    """
-    if len(minutes) < TASK_MIN_SAMPLES:
+    """真实成功耗时的平均值 × 1.5，向上取整；无样本返回 None。"""
+    if not minutes:
         return None
-    recent = minutes[-TASK_WINDOW:]
-    med = statistics.median(recent)
-    trimmed = recent
-    if len(recent) >= 5:
-        trimmed = [v for v in recent if v <= med * TASK_OUTLIER_RATIO]
-        if len(trimmed) < TASK_MIN_SAMPLES:  # 全是拖尾:退回原样本,宁松勿紧
-            trimmed = recent
-    budget = max(statistics.mean(trimmed) * 2,
-                 max(trimmed) + TASK_TAIL_PAD_MIN,
-                 TASK_MIN_BUDGET_MIN)
-    return int(round(min(budget, TASK_MAX_BUDGET_MIN)))
+    return max(1, math.ceil(statistics.mean(minutes) * TASK_BUDGET_FACTOR))
 
 
 def resolve_task_budgets(log_dir, names=None):
     """从日志得出各游戏的单任务超时预算。
 
-    返回 {游戏名: {"min": 预算分钟, "avg": 近期平均分钟(一位小数), "n": 样本数}}。
+    返回 {游戏名: {"min": 预算分钟, "avg": 历史成功平均分钟(一位小数), "n": 样本数}}。
     names 给定时只返回列表内的游戏(插件名匹配);统计不出预算的游戏不含在内,
     这些任务维持旧的宽松兜底(DEFAULT_MAX_RUN_MIN/插件 max_run_min)。
     """
@@ -354,11 +373,10 @@ def resolve_task_budgets(log_dir, names=None):
         budget = suggest_task_budget_min(minutes)
         if budget is None:
             continue
-        recent = minutes[-TASK_WINDOW:]
         out[task_name] = {
             "min": budget,
-            "avg": round(statistics.mean(recent), 1),
-            "n": len(recent),
+            "avg": round(statistics.mean(minutes), 1),
+            "n": len(minutes),
         }
     return out
 

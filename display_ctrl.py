@@ -20,6 +20,7 @@ except Exception:   # 打包环境缺 ffi DLL 等异常:降级为不可用,不�
     ctypes = None
 
 from app_paths import data_dir
+from recovery_state import write_json
 
 STATE_FILE = os.path.join(data_dir(), "display_state.json")
 
@@ -238,12 +239,7 @@ def _read_state():
 
 
 def _write_state(w, h):
-    try:
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"w": int(w), "h": int(h)}, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
+    return write_json(STATE_FILE, {"w": int(w), "h": int(h)})
 
 
 def _clear_state():
@@ -258,32 +254,36 @@ def apply_for_run(w, h):
     """开跑前切换到目标分辨率,返回 (是否切换, 说明)。
 
     已在目标分辨率时 no-op;存在未恢复状态时先恢复再切换,
-    切换成功后把原始分辨率落盘(崩溃兜底)。若旧状态恢复失败,
-    保留 state 文件里的原始分辨率记录(下次启动继续尝试恢复),
-    绝不用当前(可能错误的)分辨率覆盖或清除它。
+    切换前持久化原始分辨率(崩溃兜底)。若旧状态恢复失败,
+    保留原始记录并停止新切换,避免把残留分辨率当成原始值。
     """
     if os.name != "nt":
         return (False, "仅支持 Windows")
     pending_state = _read_state()
-    restore_broken = False
-    if pending_state is not None:
-        restored, _restore_msg = restore_if_needed()
+    if os.path.exists(STATE_FILE):
+        if pending_state is None:
+            return (False, "分辨率恢复记录损坏，请检查后再切换")
+        restored, restore_msg = restore_if_needed()
         if not restored:
-            restore_broken = True   # state 文件保留原样,结束/下次启动继续尝试
+            return (False, restore_msg or "恢复原始分辨率失败，已保留记录，下次启动将重试")
     cur = current_resolution()
     if cur == (int(w), int(h)):
-        if not restore_broken:
-            _clear_state()
-            return (False, "当前已是 %dx%d,无需切换" % (w, h))
-        return (False, "当前已是 %dx%d,无需切换；但此前恢复原始分辨率 %dx%d 失败，"
-                       "记录已保留，下次启动将重试" % (w, h, pending_state[0], pending_state[1]))
+        return (False, "当前已是 %dx%d,无需切换" % (w, h))
     if cur is None:
         return (False, "无法获取当前分辨率,跳过切换")
+    if not _write_state(*cur):
+        return (False, "无法保存原始分辨率恢复记录，已取消切换")
     ok, msg = set_resolution(w, h)
     if not ok:
+        if current_resolution() == cur:
+            _clear_state()
+        else:
+            restored, restore_msg = set_resolution(*cur)
+            if restored or current_resolution() == cur:
+                _clear_state()
+            else:
+                msg += "；恢复原始分辨率也失败：%s（已保留恢复记录）" % restore_msg
         return (False, msg)
-    if not restore_broken:
-        _write_state(*cur)
     return (True, "已切换 %dx%d → %dx%d(结束后自动恢复)" % (cur[0], cur[1], w, h))
 
 
@@ -292,6 +292,10 @@ def restore_if_needed():
     state = _read_state()
     if state is None:
         return (False, "")
+    if current_resolution() == state:
+        # 状态记录已落盘，但在真正切换前退出；或系统自行恢复了原值。
+        _clear_state()
+        return (True, "分辨率已是原始值 %dx%d" % state)
     ok, msg = set_resolution(*state)
     if ok:
         _clear_state()

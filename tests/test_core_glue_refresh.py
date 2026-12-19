@@ -92,6 +92,13 @@ class TestRefreshPatternFields(unittest.TestCase):
             self.assertEqual(p["reward_patterns"], ["StageDropsTask"])
             self.assertTrue(p["finish_on_done"])
 
+    def test_timeout_mode_refreshes_before_scheduled_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self._plugin_file(d, {"max_run_mode": "off"})
+            p = {"_file": path, "name": "绝区零", "max_run_mode": "auto"}
+            refresh_pattern_fields([p])
+            self.assertEqual(p["max_run_mode"], "off")
+
     def test_missing_and_broken_files_keep_memory(self):
         """无 _file/文件损坏:保留内存值不抛异常。"""
         keep = {"_file": os.path.join("no", "such.json"),

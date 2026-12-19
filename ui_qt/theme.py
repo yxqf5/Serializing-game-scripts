@@ -91,26 +91,18 @@ THEMES = {
     },
     "液态玻璃": {
         "dark": False,
-        # 亮色液态玻璃(Tahoe 风):明亮流光壁纸(GlassCanvas)+ 乳白半透明玻璃
-        # 面板,白色集中在顶部受光与棱边高光;文字深色。玻璃面板用
-        # card/hover_bg 的乳白渐变,壁纸透过透明容器映出色彩。
+        # 玻璃承载导航和关键操作；内容卡保持中性，避免满屏彩色玻璃。
         "wallpaper": True,
-        "bg": "#F3EFF7",         # 亮紫白:DWM 判亮标题栏、回退底色
-        "card": "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                "stop:0 rgba(255,255,255,0.72),stop:0.05 rgba(255,255,255,0.50),"
-                "stop:0.92 rgba(255,255,255,0.42),stop:1 rgba(255,255,255,0.62))",
-        "panel": "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                 "stop:0 rgba(255,255,255,0.72),stop:0.05 rgba(255,255,255,0.50),"
-                 "stop:0.92 rgba(255,255,255,0.42),stop:1 rgba(255,255,255,0.62))",
-        "line": "rgba(255,255,255,0.85)",   # 玻璃棱边高光描边(自绘开关经 qcolor 解析)
-        "fg": "#26243C",
-        "sub": "#6A6884",
-        "accent": "#0A84FF",      # iOS 蓝(亮色模式)
-        "accent_hover": "#3395FF",
-        "accent_bg": "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                     "stop:0 #6FB6FF,stop:0.5 #2E96FF,stop:1 #0774E6)",
-        "accent_bg_hover": "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                           "stop:0 #8AC3FF,stop:0.5 #4AA4FF,stop:1 #1F84F0)",
+        "bg": "#EAF1F8",
+        "card": "rgba(250,252,255,0.72)",
+        "panel": "rgba(250,252,255,0.78)",
+        "line": "#DCE5EF",
+        "fg": "#1D2B42",
+        "sub": "#617188",
+        "accent": "#1677E8",
+        "accent_hover": "#2F8AF4",
+        "accent_bg": "#1677E8",
+        "accent_bg_hover": "#2F8AF4",
         "on_accent": "#FFFFFF",
         "ok": "#34A853",
         "warn": "#E08A00",
@@ -123,23 +115,21 @@ THEMES = {
         "ok_soft": "rgba(52,168,83,14%)",
         "warn_soft": "rgba(224,138,0,14%)",
         "err_soft": "rgba(229,72,77,12%)",
-        "hover_bg": "qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    "stop:0 rgba(255,255,255,0.80),stop:0.05 rgba(255,255,255,0.58),"
-                    "stop:1 rgba(255,255,255,0.50))",
-        "dim_bg": "#E9E4F0",      # QColor 消费,保持不透明
-        "input_bg": "rgba(255,255,255,0.55)",   # 输入框:乳白磨砂
-        "dialog_bg": "#F6F3FA",   # QDialog 顶层弹窗必须不透明
+        "hover_bg": "rgba(255,255,255,0.82)",
+        "dim_bg": "#E7EEF6",
+        "input_bg": "rgba(255,255,255,0.80)",
+        "dialog_bg": "#F7FAFE",
         "splitter_bg": "transparent",
-        "popup_bg": "#F7F4FB",    # 菜单/下拉/ToolTip 顶层弹窗,必须不透明
-        "log_bg": "#141225",
-        "log_bar": "#1A182E",
-        "log_line": "#2A2742",
-        "log_fg": "#EEECF8",
-        "log_sub": "#8D8AA8",
-        "log_accent": "#6FB6FF",
-        "log_gold": "#FFD75E",
-        "log_blue": "#6FD6FF",
-        "radius": 12,
+        "popup_bg": "#F7FAFE",
+        "log_bg": "#FAFCFF",
+        "log_bar": "#F0F5FA",
+        "log_line": "#DCE5EF",
+        "log_fg": "#26364D",
+        "log_sub": "#687A91",
+        "log_accent": "#176CC5",
+        "log_gold": "#9A6500",
+        "log_blue": "#1E729F",
+        "radius": 18,
     },
     # ---- 以下四套复刻自 tkinter 版(游戏助手.pyw THEMES 原文) ----
     "橙黑": {
@@ -559,14 +549,12 @@ def qss(theme_name: str, settings: dict) -> str:
     QScrollArea > QWidget > QWidget {{ background: transparent; }}
     /* ---- 液态玻璃:胶囊导航 ---- */
     QPushButton[class="nav"] {{
-        border-left: none; border-radius: 11px; margin: 1px 8px;
+        border-left: none; border-radius: 18px; margin: 1px 8px;
     }}
-    QPushButton[class="nav"]:hover {{ background: rgba(255,255,255,0.45); }}
+    QPushButton[class="nav"]:hover {{ background: rgba(255,255,255,0.58); }}
     QPushButton[class="nav"][navActive="true"] {{
-        border: 1px solid rgba(255,255,255,0.95);
-        background: qlineargradient(x1:0,y1:0,x2:0,y2:1,
-            stop:0 rgba(255,255,255,0.85),stop:0.5 rgba(255,255,255,0.62),
-            stop:1 rgba(255,255,255,0.70));
+        border: 1px solid rgba(255,255,255,0.90);
+        background: rgba(255,255,255,0.74);
     }}
     QPushButton[class="anchor"] {{
         border-left: none; border-radius: 8px; margin: 0 6px;
@@ -577,6 +565,12 @@ def qss(theme_name: str, settings: dict) -> str:
         background: rgba(255,255,255,0.62);
     }}
     QFrame#runbar {{ background: transparent; border: none; }}
+    QFrame#queueCard {{ background: transparent; border: none; }}
+    QFrame#logConsole {{ border-radius: 20px; }}
+    QPlainTextEdit#logview {{ border-bottom-left-radius: 19px; border-bottom-right-radius: 19px; }}
+    QPushButton[class="accent"] {{ border-radius: 17px; }}
+    QPushButton[class="danger"] {{ border-radius: 17px; color: #BD4E55;
+                                    border-color: #E5BCC2; }}
     /* ---- 液态玻璃:滑块/进度条 iOS 亮色式 ---- */
     QSlider::groove:horizontal {{
         background: rgba(38,36,60,0.16); border-radius: 2px; height: 4px;

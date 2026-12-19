@@ -20,6 +20,9 @@
 
 import os
 import glob
+import gzip
+import json
+from datetime import datetime
 import re
 import time
 
@@ -36,6 +39,12 @@ MAX_INCOMPLETE_TAIL = 3
 # 单次 poll 最多读入的字节数：脚本异常时一次性倾泻超大日志也不会内存爆涨，
 # 剩余增量由后续 poll 分批消化
 MAX_POLL_READ = 8 * 1024 * 1024
+
+# OneDragon / March7th 的本轮启动记录，用来识别脱离启动器进程树的游戏。
+_GAME_LAUNCH_RE = re.compile(
+    r'(?:尝试自动启动游戏\s+路径为\s+|游戏启动[：:]\s*)"?(.+?\.exe)"?(?:\s|$)',
+    re.IGNORECASE,
+)
 
 # MAA 掉落行(StageDropsTask 的 JSON)里的 物品名+数量 对，用于压缩成
 # 「龙门币×40000」一类的短文本放进汇总行
@@ -248,13 +257,14 @@ class ScriptLogWatcher:
     def __init__(self, log_file="", encoding="auto",
                  daily_done_patterns=None, daily_pending_patterns=None,
                  stamina_patterns=None, reward_patterns=None,
-                 max_per_category=20):
+                 max_per_category=20, diagnostic_patterns=None):
         self.pattern = (log_file or "").strip().strip('"')
         self.encoding = encoding or "auto"
         self.daily_done_re = self._compile(daily_done_patterns)
         self.daily_pending_re = self._compile(daily_pending_patterns)
         self.stamina_re = self._compile(stamina_patterns)
         self.reward_re = self._compile(reward_patterns)
+        self.diagnostic_re = self._compile(diagnostic_patterns)
         self.max_per_category = max(1, int(max_per_category))
 
         self.path = None
@@ -267,6 +277,9 @@ class ScriptLogWatcher:
         self._daily_pending = []
         self._stamina = []
         self._rewards = []
+        self._diagnostics = []
+        self.game_launch_path = None
+        self.game_launch_sequence = 0
 
     @staticmethod
     def _compile(patterns):
@@ -296,6 +309,8 @@ class ScriptLogWatcher:
         先清理旧日志再建新文件的窗口期）。此时不再整轮放弃提取，而是进入
         待跟随状态（path=None），poll() 探测到文件出现后自动从头监控。
         """
+        self.game_launch_path = None
+        self.game_launch_sequence = 0
         self.path = resolve_log_file(self.pattern)
         self._offset = 0
         self._pending = b""
@@ -346,7 +361,12 @@ class ScriptLogWatcher:
         if path != self.path or size < self._offset or (
                 self._identity is not None and identity is not None
                 and identity != self._identity):
-            # 日志轮转：换文件/被替换/被清空（含新文件比旧 offset 更大的情况），从头读
+            # 日志轮转：换文件/被替换/被清空（含新文件比旧 offset 更大的情况）。
+            # 先把旧流自上次读取以来的未读尾部找回来（改名归档/复制截断都会
+            # 让这段内容从当前路径消失），再从头读新文件，避免恰好落在
+            # 轮转窗口里的关键行永久丢失（runner 轮询间隔 5 秒，高频日志
+            # 每次轮转平均有上百 KB 积压）。
+            self._drain_before_rotation()
             self.path = path
             self._offset = 0
             self._pending = b""
@@ -379,10 +399,58 @@ class ScriptLogWatcher:
         for line in parts:
             self._classify_line(line)
 
+    def _drain_stream(self, path, offset):
+        """一次性读出 path 自 offset 起的剩余字节并分类（不改动路径/偏移簿记）。
+
+        轮转找回专用：供 _drain_before_rotation 在重置前把旧流尾部收进来。
+        复用与 poll 相同的解码与半行拼接状态（_pending/_partial 属于旧流）。
+        """
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        if size <= offset:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(offset)
+                data = f.read(MAX_POLL_READ)
+        except OSError:
+            return
+        if data:
+            self._last_activity = time.time()
+        if self._pending:
+            data = self._pending + data
+        text, self._pending = _decode_incremental(data, self._encodings())
+        if self._partial:
+            text = self._partial + text
+        parts = text.splitlines()
+        # 归档文件的最后半行不再等待拼接（随后轮转分支会清空拼接状态）
+        for line in parts:
+            self._classify_line(line)
+
+    def _drain_before_rotation(self):
+        """轮转重置前的旧流尾部找回钩子，默认尝试当前路径的剩余字节。
+
+        旧文件还在（复制后截断、被替换前的瞬间）时直接读完；改名式轮转
+        由子类按归档命名规则扩展（见 _ArchiveFollowLogWatcher）。
+        """
+        if not self.path or self._offset <= 0:
+            return
+        self._drain_stream(self.path, self._offset)
+
     def _classify_line(self, line):
         line = line.strip()
         if not line:
             return
+        launch = _GAME_LAUNCH_RE.search(line)
+        if launch:
+            self.game_launch_path = launch.group(1).strip().strip('"')
+            self.game_launch_sequence += 1
+        if self.diagnostic_re and any(r.search(line) for r in self.diagnostic_re):
+            # 诊断独立于完成判定：暂时错误不能推翻稍后真正的领奖成功。
+            self._diagnostics.append(line)
+            self._diagnostics = _dedup_keep_order(self._diagnostics)[-self.max_per_category:]
         if self.reward_re and any(r.search(line) for r in self.reward_re):
             # 数量行独立记录，不占用其它分类：同一行可同时是体力行
             # （如崩铁「开拓力剩余26/300」既进 ⚡ 也进汇总行的 📦）
@@ -460,6 +528,7 @@ class ScriptLogWatcher:
                 uniq = uniq[-self.max_per_category:]
             out[key] = uniq
         out["truncated"] = truncated
+        out["diagnostics"] = list(self._diagnostics)
         out["reward_compact"] = compact_reward_lines(out["reward"])
         out["task_status"] = resolve_task_status(
             out["daily_done"], out["daily_pending"],
@@ -467,3 +536,337 @@ class ScriptLogWatcher:
             pending_configured=bool(self.daily_pending_re),
         )
         return out
+
+
+class OneDragonLogWatcher(ScriptLogWatcher):
+    """识别首次进游戏时最后一个有意义的操作及其后的静默。"""
+
+    STARTUP_IDLE_SECONDS = 120
+    _OPERATION = re.compile(
+        r"指令\[\s*(.*?)\s*\]\s+(节点 .+?|执行成功|执行失败)\s+返回状态\s*(.*)$")
+    _WAIT_STATES = {"返回重试", "未知画面", "未获取到游戏截图"}
+
+    def start(self):
+        self._startup_line = None
+        self._startup_finished = False
+        return super().start()
+
+    def _classify_line(self, line):
+        super()._classify_line(line)
+        if self._startup_finished or not self.game_launch_sequence:
+            return
+        match = self._OPERATION.search(line.strip())
+        if not match:
+            return
+        operation, step, status = match.groups()
+        if operation == "进入游戏" and step.endswith("画面识别") and status in self._WAIT_STATES:
+            self._startup_line = line.strip()
+        elif self._startup_line is not None or (
+                operation == "进入游戏" and (step.startswith("执行") or "点击进入游戏" in (step + status))):
+            # 一旦越过首次识别等待，后续登录、更新、切号和日常都不整项重跑。
+            self._startup_finished = True
+            self._startup_line = None
+
+    def startup_stall_line(self):
+        if (self._startup_line and not self.has_done_evidence()
+                and self.idle_seconds() >= self.STARTUP_IDLE_SECONDS):
+            return self._startup_line
+        return None
+
+
+class _ArchiveFollowLogWatcher(ScriptLogWatcher):
+    """改名归档式轮转的找回监控：旧文件被改名后仍能续读未读尾部。
+
+    MaaEnd 的 maafw.log 每 5 分钟左右整体改名为 maafw.bak.<时间>.log 并
+    新建同名文件。轮转检测触发时旧路径已不存在，基类排水读不到任何东西；
+    本类按归档通配符找到刚归档的文件，从上次偏移继续读——无论轮转是
+    改名式还是复制式都恰好覆盖未读积压（旧归档因比偏移短而自然空读）。
+
+    只认本次运行期间写过的归档（mtime ≥ 启动时刻）：若某天轮转改为原地
+    清空、不再产生新归档，目录里上次运行留下的更大旧归档会被误当作续读
+    目标，把昨天的事件行注入本次判定（假成功）。
+    """
+
+    _archive_glob = ""
+    _TIMESTAMP = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\]")
+
+    def start(self):
+        self._read_compressed = set()
+        return super().start()
+
+    def poll(self):
+        super().poll()
+        if not (self._archive_glob and self.path):
+            return
+        folder = os.path.dirname(os.path.abspath(self.path))
+        cutoff = datetime.fromtimestamp(self._started_at).isoformat(sep=" ", timespec="milliseconds")
+        # MaaFramework 可能在轮转之后才生成 .gz，不能只在替换当下找归档。
+        for path in glob.glob(os.path.join(folder, self._archive_glob + ".gz")):
+            if path in self._read_compressed:
+                continue
+            try:
+                if os.path.getmtime(path) < self._started_at - 2.0:
+                    continue
+                with gzip.open(path, "rt", encoding="utf-8", errors="replace") as stream:
+                    events = []
+                    for line in stream:
+                        if ("[msg=Tasker.Task." not in line
+                                and "[msg=Node.PipelineNode.Failed]" not in line):
+                            continue
+                        timestamp = self._TIMESTAMP.match(line)
+                        if timestamp and timestamp.group(1) >= cutoff:
+                            events.append(line)
+            except (OSError, EOFError):
+                continue  # 压缩还没写完，等下次轮询。
+            self._read_compressed.add(path)
+            for line in events:
+                self._classify_line(line)
+
+    def _drain_before_rotation(self):
+        super()._drain_before_rotation()
+        if not (self._archive_glob and self.path):
+            return
+        folder = os.path.dirname(os.path.abspath(self.path))
+        newest, newest_mtime = None, None
+        for cand in glob.glob(os.path.join(folder, self._archive_glob)):
+            try:
+                mtime = os.path.getmtime(cand)
+            except OSError:
+                continue
+            if mtime < self._started_at - 2.0:
+                continue   # 上次运行留下的旧归档：不是本次轮转的产物
+            if newest is None or mtime > newest_mtime:
+                newest, newest_mtime = cand, mtime
+        if newest is not None:
+            self._drain_stream(newest, self._offset)
+
+
+class _MaaEndServiceLogWatcher(ScriptLogWatcher):
+    """按 JSON 字段捕捉明确的任务中止，不依赖字段顺序或空格。"""
+
+    def _classify_line(self, line):
+        try:
+            detail = json.loads(line)
+        except (ValueError, TypeError):
+            return
+        if isinstance(detail, dict) and detail.get("stop_task") is True:
+            self._daily_pending.append(line)
+
+
+class _MaaEndClientLogWatcher(ScriptLogWatcher):
+    """客户端的任务失败事件只留时间、任务编号和节点名。"""
+
+    _FAILURE = re.compile(
+        r"\[telemetry\] task failure\b.*?\btask_id=(\d+)\s+task=([A-Za-z_][A-Za-z_0-9]*)\b")
+    _TIME = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\[(\d{2}:\d{2}:\d{2})\]")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.failures = {}
+
+    def start(self):
+        self.failures.clear()
+        return super().start()
+
+    def _classify_line(self, line):
+        match = self._FAILURE.search(line)
+        if not match:
+            return
+        timestamp = self._TIME.search(line)
+        self.failures[int(match.group(1))] = (
+            match.group(2), timestamp.group(1) if timestamp else "")
+
+
+def maaend_daily_plan(launcher):
+    """按启用顺序读取活动实例，每轮记录领奖前是否配置了切号。"""
+    path = os.path.join(os.path.dirname(launcher), "config", "mxu-MaaEnd.json")
+    try:
+        with open(path, encoding="utf-8-sig") as stream:
+            config = json.load(stream)
+        instances = config["instances"]
+        active = config.get("lastActiveInstanceId")
+        if active:
+            instances = [i for i in instances if i["id"] == active]
+        if len(instances) != 1:
+            return (), "无法确定 MaaEnd 当前实例"
+        instance = instances[0]
+        controller = instance.get("controllerName")
+        plan = []
+        switch = False
+        for task in instance["tasks"]:
+            enabled = task.get("enabledByController", {}).get(controller, task.get("enabled"))
+            if not isinstance(enabled, bool):
+                return (), "无法读取 MaaEnd 任务开关"
+            if not enabled:
+                continue
+            if task["taskName"] == "AccountSwitch":
+                switch = True
+            elif task["taskName"] == "DailyRewards":
+                plan.append(switch)
+                switch = False
+        if not plan:
+            return (), "MaaEnd 当前实例未启用日常领奖"
+        return tuple(plan), ""
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return (), "读取 MaaEnd 当前任务配置失败"
+
+
+class MaaEndLogWatcher(ScriptLogWatcher):
+    """以本轮启动前的任务计划、原生任务事件和整队列收尾共同判定。"""
+
+    _EVENT = re.compile(r"\[msg=(Tasker\.Task\.(?:Succeeded|Failed)|Node\.PipelineNode\.Failed)\]"
+                        r"\s+\[details=")
+    _CRITICAL = {"AccountSwitchStart", "DailyRewardStart", "AccountSwitch", "DailyRewards"}
+
+    def __init__(self, *args, task_log_file="", service_log_file="",
+                 client_log_file="", daily_plan=(), plan_error="", **kwargs):
+        self.daily_plan = daily_plan
+        self.plan_error = plan_error
+        self.expected = len(daily_plan)
+        super().__init__(*args, **kwargs)
+        self.task_log = _ArchiveFollowLogWatcher(
+            log_file=task_log_file, encoding="utf-8",
+            daily_done_patterns=[r'\[msg=Tasker\.Task\.Succeeded\].*"entry"\s*:\s*"(?:AccountSwitchStart|DailyRewardStart)"'],
+            daily_pending_patterns=[
+                r'\[msg=Tasker\.Task\.Failed\]',
+                r'\[msg=Node\.PipelineNode\.Failed\].*"name"\s*:\s*"(?:AccountSwitchStart|DailyRewardStart)"',
+            ],
+        )
+        self.task_log._archive_glob = "maafw.bak.*.log"
+        self.service_log = _MaaEndServiceLogWatcher(
+            log_file=service_log_file, encoding="utf-8")
+        self.client_log = _MaaEndClientLogWatcher(
+            log_file=client_log_file, encoding="utf-8",
+        )
+
+    def start(self):
+        ready = super().start()
+        self.task_log.start()
+        self.service_log.start()
+        self.client_log.start()
+        return ready
+
+    def poll(self):
+        super().poll()
+        self.task_log.poll()
+        self.service_log.poll()
+        self.client_log.poll()
+
+    def _framework_events(self):
+        for line in self.task_log._daily_done + self.task_log._daily_pending:
+            match = self._EVENT.search(line)
+            if not match:
+                continue
+            try:
+                details, _ = json.JSONDecoder().raw_decode(line[match.end():])
+                task_id = int(details["task_id"])
+            except (ValueError, TypeError, KeyError):
+                continue
+            entry = details.get("entry", details.get("name", ""))
+            if isinstance(entry, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,100}", entry):
+                yield match.group(1), task_id, entry
+
+    def _events(self):
+        successes = {}
+        failed = set()
+        for event, task_id, entry in self._framework_events():
+            if event == "Tasker.Task.Succeeded":
+                successes[task_id] = entry
+            elif entry in self._CRITICAL:
+                failed.add(task_id)
+        for task_id, (entry, _) in self.client_log.failures.items():
+            if entry in self._CRITICAL:
+                failed.add(task_id)
+        return successes, failed
+
+    def _completed_accounts(self):
+        """按原生递增任务编号去重。首轮可直接在线，切号失败仍由关键失败拦截。"""
+        successes, failed = self._events()
+        count = 0
+        switched = False
+        for task_id, entry in sorted(successes.items()):
+            if task_id in failed:
+                continue
+            if entry == "AccountSwitchStart":
+                switched = True
+            elif entry == "DailyRewardStart":
+                if count >= self.expected:
+                    break
+                if self.daily_plan[count] and not switched:
+                    continue
+                count += 1
+                switched = False
+        return count
+
+    def has_pending_evidence(self):
+        return (super().has_pending_evidence()
+                or any(event != "Tasker.Task.Succeeded" and entry in self._CRITICAL
+                       for event, _, entry in self._framework_events())
+                or self.service_log.has_pending_evidence()
+                or any(entry in self._CRITICAL
+                       for entry, _ in self.client_log.failures.values()))
+
+    def has_abort_evidence(self):
+        """只有启动失败或服务明确请求中止，才提前结束外层等待。"""
+        return (super().has_pending_evidence()
+                or self.service_log.has_pending_evidence())
+
+    def has_done_evidence(self):
+        return (not self.has_pending_evidence()
+                and self.expected > 0 and not self.plan_error
+                and self._completed_accounts() >= self.expected
+                and super().has_done_evidence())
+
+    def finish(self):
+        # 自退前最后一条任务事件可能刚写盘，收尾时再读一次各日志。
+        self.poll()
+        result = super().finish()
+        self.task_log._flush_tail()
+        self.service_log._flush_tail()
+        self.client_log._flush_tail()
+        completed = self._completed_accounts()
+        pending = list(result["daily_pending"])
+        diagnostics = list(result.get("diagnostics") or [])
+        for line in self.service_log._daily_pending:
+            try:
+                detail = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            # 只输出明确错误和数值尺寸，不持久化原始 JSON 或账号字段。
+            message = str(detail.get("message", "任务请求中止")).split("{", 1)[0][:240]
+            message = re.sub(r"https?://\S+", "[链接]", message)
+            message = re.sub(r"\b\d{6,}\b|\b[A-Za-z0-9_-]{24,}\b", "[标识]", message)
+            reason = "MaaEnd 中止：" + message
+            dimensions = [detail.get(key) for key in ("width", "height")]
+            if all(isinstance(value, (int, float)) and not isinstance(value, bool)
+                   for value in dimensions):
+                reason += "，游戏窗口 %s×%s" % tuple(dimensions)
+                if "resolution" in message.lower():
+                    reason += "，要求 16:9"
+            pending.append(reason)
+            diagnostics.append(reason)
+        for event, task_id, entry in self._framework_events():
+            if event != "Tasker.Task.Succeeded":
+                reason = "MaaEnd 任务失败：%s（任务 %d，%s）" % (entry, task_id, event)
+                diagnostics.append(reason)
+                if entry in self._CRITICAL:
+                    pending.append(reason)
+        for task_id, (entry, timestamp) in self.client_log.failures.items():
+            reason = "MaaEnd %s任务失败：%s（任务 %d）" % (
+                (timestamp + " ") if timestamp else "", entry, task_id)
+            diagnostics.append(reason)
+            if entry in self._CRITICAL:
+                pending.append(reason)
+        result["diagnostics"] = _dedup_keep_order(diagnostics)[-self.max_per_category:]
+        if self.plan_error or not self.expected:
+            pending.append(self.plan_error or "无法确认 MaaEnd 日常计划")
+        elif completed < self.expected:
+            pending.append("终末地日常仅确认 %d/%d 轮完成。" % (completed, self.expected))
+        elif not pending and result["daily_done"]:
+            result["daily_done"].append("终末地日常已确认 %d/%d 轮完成。" % (completed, self.expected))
+        if pending:
+            result["daily_pending"] = _dedup_keep_order(pending)[-self.max_per_category:]
+        if pending or not result["daily_done"]:
+            result["daily_done"] = []
+            result["task_status"] = TASK_INCOMPLETE
+        return result

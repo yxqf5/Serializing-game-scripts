@@ -51,12 +51,13 @@ class LogPanel(QWidget):
         t = self._theme()
         settings = self._settings()
 
-        # 整体 = 一张深色终端卡(明暗两主题下观感一致):头部工具栏 + 日志正文
+        # 日志随主题协调：玻璃主题使用明亮内容层，其余主题沿用终端配色。
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 0, 18, 8)
         root.setSpacing(0)
 
         console = QFrame()
+        self._console = console
         console.setObjectName("logConsole")
         console.setStyleSheet(
             "QFrame#logConsole { background:%s; border:1px solid %s; }"
@@ -69,6 +70,7 @@ class LogPanel(QWidget):
 
         # ---- 工具栏(顺序照旧:跟随/复制/清空/导出/目录/导入/专注) ----
         head = QWidget()
+        self._head = head
         head.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         head.setStyleSheet("background:%s; border-bottom:1px solid %s;"
                            % (t["log_bar"], t["log_line"]))
@@ -260,6 +262,12 @@ class LogPanel(QWidget):
         """刷新工具栏字体/配色、行数计数与各按钮(主题/字号变化后也走这里)。"""
         settings = self._settings()
         t = self._theme()
+        self._console.setStyleSheet(
+            "QFrame#logConsole { background:%s; border:1px solid %s; }"
+            % (t["log_bg"], t["log_line"]))
+        self._head.setStyleSheet(
+            "background:%s; border-bottom:1px solid %s;"
+            % (t["log_bar"], t["log_line"]))
         for btn in self._toolbar_btns:
             btn.setFont(theme.font(settings, 9))
             if btn is not self.log_follow_btn:

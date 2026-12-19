@@ -59,6 +59,10 @@ def run_plugin(plugin, watcher=None):
     if watcher is not None:
         runner._start_log_watcher = lambda p: watcher
     killed = []
+    clock = [1000.0]
+
+    def advance(seconds):
+        clock[0] += max(0.001, float(seconds))
     orig = rc._tasklist_running
     # 助手与游戏都视为常驻运行（跑完没收尾的卡死场景）
     rc._tasklist_running = lambda name: True
@@ -67,7 +71,8 @@ def run_plugin(plugin, watcher=None):
                 patch.object(rc, "_kill",
                              side_effect=lambda name, _log, label="助手",
                              level=None: killed.append((name, label))), \
-                patch("time.sleep", new=lambda _s: None):
+                patch.object(rc.time, "time", new=lambda: clock[0]), \
+                patch.object(rc.time, "sleep", new=advance):
             runner._wait_until_any_appear = lambda _p, _t, on_tick=None: True
             out = {}
             result = runner._run_one(1, 1, plugin, out=out)

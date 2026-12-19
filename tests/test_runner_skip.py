@@ -53,6 +53,34 @@ class TestRunnerSkip(unittest.TestCase):
         self.assertTrue(skipped_events)
         self.assertEqual(skipped_events[0].get("task_status"), rc.TASK_INCOMPLETE)
         self.assertEqual(events[-1]["type"], "queue_finished")
+        self.assertEqual(events[-1]["result"], "partial")
+
+    def test_queue_result_requires_all_tasks_confirmed(self):
+        cases = (
+            ((rc.TASK_COMPLETED, rc.TASK_COMPLETED), "completed", (2, 0, 0)),
+            ((rc.TASK_COMPLETED, rc.TASK_INCOMPLETE), "partial", (1, 1, 0)),
+            ((rc.TASK_COMPLETED, rc.TASK_UNKNOWN), "partial", (1, 0, 1)),
+        )
+
+        def run_one(_runner, _index, _total, plugin, parallel=False, out=None):
+            out["task_status"] = plugin["status"]
+            return "completed"
+
+        for statuses, expected_result, expected_counts in cases:
+            with self.subTest(statuses=statuses):
+                events, logs = [], []
+                runner = rc.Runner(logs.append, event_func=events.append)
+                plugins = [{"name": "任务%d" % i, "status": status}
+                           for i, status in enumerate(statuses, 1)]
+                with patch.object(rc.Runner, "_run_one", run_one):
+                    runner.run_all(plugins)
+                final = events[-1]
+                self.assertEqual(final["result"], expected_result)
+                self.assertEqual(tuple(final[key] for key in (
+                    "completed_count", "incomplete_count", "unknown_count")),
+                    expected_counts)
+                if expected_result == "partial":
+                    self.assertFalse(any("全部任务执行完成" in line for line in logs))
 
     def test_event_callback_failure_never_breaks_runner(self):
         logs = []
@@ -146,6 +174,36 @@ class TestRunnerSkip(unittest.TestCase):
         t0 = _time.time()
         runner._sleep_interruptible(10)
         self.assertLess(_time.time() - t0, 2)
+
+    def test_stop_before_launcher_does_not_create_process(self):
+        stop = threading.Event()
+        stop.set()
+        runner = rc.Runner(lambda _line, level=None: None, stop)
+        plugin = {"name": "测试退出", "launcher": __file__}
+        with patch.object(rc.subprocess, "Popen") as popen:
+            self.assertEqual(runner._run_one(1, 1, plugin), "stopped")
+        popen.assert_not_called()
+
+    def test_explorer_prelaunch_is_not_claimed_for_bulk_cleanup(self):
+        """资源管理器代理可能复用系统 Shell，停止任务不能结束它。"""
+        class Owner:
+            roots = []
+
+            def add_root(self, process):
+                self.roots.append(process)
+
+        owner = Owner()
+        previous = getattr(rc._process_scope, "owner", None)
+        rc._process_scope.owner = owner
+        try:
+            runner = rc.Runner(lambda _line, level=None: None)
+            with (patch.object(rc, "_tasklist_running", return_value=False),
+                  patch.object(rc.subprocess, "Popen") as popen):
+                runner._run_pre_launch({"pre_skip_if_running": False}, __file__)
+            popen.assert_called_once()
+            self.assertEqual(owner.roots, [])
+        finally:
+            rc._process_scope.owner = previous
 
     def test_build_pre_cmd_default_uses_explorer_proxy(self):
         cmd, used = rc.build_pre_cmd(r"D:\Game\Endfield.exe", [])

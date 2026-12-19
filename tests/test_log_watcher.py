@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import os
+import json
 import sys
 import tempfile
 import time
@@ -50,6 +51,27 @@ class TestResolveLogFile(unittest.TestCase):
 
 
 class TestScriptLogWatcher(unittest.TestCase):
+    def test_only_fresh_game_launch_line_is_a_process_witness(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "run.log")
+            old = r"C:\Games\old\ZenlessZoneZero.exe"
+            current = r"E:\Games\ZenlessZoneZero Game\ZenlessZoneZero.exe"
+            _write_gbk(p, "[04:00:00] [INFO]: 尝试自动启动游戏 路径为 " + old + "\n")
+            w = lw.ScriptLogWatcher(log_file=p, encoding="gbk")
+            self.assertTrue(w.start())
+            w.poll()
+            self.assertIsNone(w.game_launch_path)
+            self.assertEqual(w.game_launch_sequence, 0)
+            _append_gbk(p, "[05:00:39] [INFO]: 尝试自动启动游戏 路径为 " + current + "\n")
+            w.poll()
+            self.assertEqual(w.game_launch_path, current)
+            self.assertEqual(w.game_launch_sequence, 1)
+            w.poll()
+            self.assertEqual(w.game_launch_sequence, 1)
+            _append_gbk(p, "[05:30:39] [INFO]: 尝试自动启动游戏 路径为 " + current + "\n")
+            w.poll()
+            self.assertEqual(w.game_launch_sequence, 2)
+
     def test_classify_daily_and_stamina_gbk(self):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "run.log")
@@ -519,6 +541,452 @@ class TestIdleTracking(unittest.TestCase):
             w._last_activity -= 300
             w.poll()  # 无新内容：静默计时不应被刷新
             self.assertGreaterEqual(w.idle_seconds(), 300)
+
+
+class TestMaaEndTwoAccounts(unittest.TestCase):
+    def make_watcher(self, folder):
+        app = os.path.join(folder, "app.log")
+        task = os.path.join(folder, "maafw.log")
+        service = os.path.join(folder, "go-service.log")
+        for path in (app, task, service):
+            open(path, "w", encoding="utf-8").close()
+        watcher = lw.MaaEndLogWatcher(
+            daily_plan=(False, False),
+            log_file=app, task_log_file=task, service_log_file=service,
+            daily_done_patterns=["收到停止自身请求", "kind: tasks-completed"],
+            daily_pending_patterns=["任务启动失败"])
+        watcher.start()
+        return watcher, app, task, service
+
+    @staticmethod
+    def append(path, text):
+        with open(path, "a", encoding="utf-8") as file:
+            file.write(text + "\n")
+
+    @staticmethod
+    def success(entry, task_id):
+        return ('[INF] [msg=Tasker.Task.Succeeded] '
+                '[details={"entry":"%s","task_id":%d}]' % (entry, task_id))
+
+    def test_active_controller_daily_plan(self):
+        with tempfile.TemporaryDirectory() as folder:
+            os.mkdir(os.path.join(folder, "config"))
+            path = os.path.join(folder, "config", "mxu-MaaEnd.json")
+            launcher = os.path.join(folder, "MaaEnd.exe")
+            self.assertTrue(lw.maaend_daily_plan(launcher)[1])
+            daily = {"taskName": "DailyRewards", "enabled": True}
+            switch = {"taskName": "AccountSwitch", "enabled": True}
+            disabled = {"enabledByController": {"PC": False, "Cloud": True}}
+            tasks = [switch, daily, dict(switch, **disabled), dict(daily, **disabled)]
+            config = {"lastActiveInstanceId": "current", "instances": [
+                {"id": "unused", "tasks": [daily, switch, daily]},
+                {"id": "current", "controllerName": "PC", "tasks": tasks}]}
+
+            def read_plan():
+                with open(path, "w", encoding="utf-8-sig") as file:
+                    json.dump(config, file)
+                return lw.maaend_daily_plan(launcher)
+
+            self.assertEqual(read_plan(), ((True,), ""))
+            tasks[:] = [daily, switch, daily, switch, daily]
+            self.assertEqual(read_plan(), ((False, True, True), ""))
+            tasks.clear()
+            self.assertTrue(read_plan()[1])
+            config["lastActiveInstanceId"] = "stale"
+            self.assertTrue(read_plan()[1])
+
+    def test_dynamic_plan_and_queue_end(self):
+        for plan, events, expected in [
+                ((False,), "D", True), ((True,), "SD", True), ((True,), "D", False),
+                ((True, True), "SDD", False), ((False, True), "DSD", True),
+                ((False, True, True), "DSDSD", True), ((), "SD", False),
+                ((True,), "FSD", False), ((True,), "", False)]:
+            with self.subTest(plan=plan, events=events), tempfile.TemporaryDirectory() as folder:
+                app = os.path.join(folder, "app.log")
+                task = os.path.join(folder, "maafw.log")
+                watcher = lw.MaaEndLogWatcher(log_file=app, task_log_file=task,
+                                             daily_plan=plan, daily_done_patterns=["收尾"])
+                watcher.start()
+                for num, event in enumerate(events, 1):
+                    line = self.success("DailyRewardStart" if event == "D" else "AccountSwitchStart", num)
+                    if event == "F":
+                        line = line.replace("Succeeded", "Failed")
+                    self.append(task, line)
+                    self.append(task, line)
+                watcher.poll()
+                self.assertFalse(watcher.has_done_evidence())
+                self.append(app, "收尾")
+                watcher.poll()
+                self.assertEqual(watcher.has_done_evidence(), expected)
+                result = watcher.finish()
+                self.assertEqual(result["task_status"], lw.TASK_COMPLETED if expected else lw.TASK_INCOMPLETE)
+                if expected:
+                    self.assertIn("%d/%d" % (len(plan), len(plan)), result["daily_done"][-1])
+
+    def test_self_stop_without_both_accounts_is_incomplete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, self.success("AccountSwitchStart", 1))
+            self.append(task, self.success("DailyRewardStart", 2))
+            self.append(app, "收到停止自身请求")
+            watcher.poll()
+            self.assertFalse(watcher.has_done_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", result["daily_pending"][0])
+
+    def test_two_distinct_account_runs_and_queue_end_complete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            for task_id, entry in enumerate(("AccountSwitchStart", "DailyRewardStart",
+                                             "AccountSwitchStart", "DailyRewardStart"), 1):
+                self.append(task, self.success(entry, task_id))
+                self.append(task, self.success(entry, task_id))  # MAA 多进程重复事件
+            watcher.poll()
+            self.assertFalse(watcher.has_done_evidence())
+            self.append(app, "收到停止自身请求")
+            watcher.poll()
+            self.assertTrue(watcher.has_done_evidence())
+            self.assertEqual(watcher.finish()["task_status"], lw.TASK_COMPLETED)
+
+    def test_real_failure_shape_beats_tasker_success_and_self_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, service = self.make_watcher(folder)
+            self.append(task, self.success("AccountSwitchStart", 200000001))
+            self.append(task, '[INF] [msg=Node.PipelineNode.Failed] '
+                              '[details={"name":"AccountSwitchStart","task_id":200000001}]')
+            self.append(service, '{"level":"error","entry":"AccountSwitchStart",'
+                                 '"stop_task":true,"width":2560,"height":1380,'
+                                 '"message":"resolution check failed"}')
+            self.append(app, "收到停止自身请求")
+            watcher.poll()
+            self.assertTrue(watcher.has_pending_evidence())
+            self.assertTrue(watcher.has_abort_evidence())
+            self.assertFalse(watcher.has_done_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("2560×1380", " ".join(result["daily_pending"]))
+
+    def test_account_switch_failure_leaves_queue_running(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, '[INF] [msg=Tasker.Task.Failed] '
+                              '[details={"task_id":200000001,"entry":"AccountSwitchStart"}]')
+            watcher.poll()
+            self.assertTrue(watcher.has_pending_evidence())
+            self.assertFalse(watcher.has_abort_evidence())
+            self.assertFalse(watcher.has_done_evidence())
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            self.append(app, "收到停止自身请求")
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+
+    def test_first_account_daily_without_switch_counts_today_replay(self):
+        """2026-10-25 真实形态回放：账号1开局即在线（无切号事件）日常成功，
+        切到账号2后其日常成功 → 应判双账号完成；旧"切号→日常"配对会把
+        首轮漏掉、误报 1/2。"""
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            # 06:17:59 账号1日常成功（队列里它前面只有启动等任务，没有切号）
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            self.append(task, self.success("DailyRewardStart", 200000012))  # 双进程重复事件
+            # 06:19:08 切到账号2
+            self.append(task, self.success("AccountSwitchStart", 200000013))
+            # 06:32:21 账号2日常成功
+            self.append(task, self.success("DailyRewardStart", 200000019))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertTrue(watcher.has_done_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_COMPLETED)
+            self.assertEqual(result["daily_pending"], [])
+
+    def test_second_account_daily_missing_is_incomplete(self):
+        """账号1日常成功、切号成功，但账号2日常未跑完队列即收尾 → 1/2。"""
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            self.append(task, self.success("AccountSwitchStart", 200000013))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertFalse(watcher.has_done_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+
+    def test_failed_daily_task_id_excluded_from_count(self):
+        """根节点失败的日常任务编号即便伴随成功事件也不计数（防假成功）。"""
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            self.append(task, '[INF] [msg=Node.PipelineNode.Failed] '
+                              '[details={"name":"DailyRewardStart","task_id":200000012}]')
+            self.append(task, self.success("AccountSwitchStart", 200000013))
+            self.append(task, self.success("DailyRewardStart", 200000019))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+
+    def test_task_log_rotation_keeps_events_across_renames(self):
+        """maafw.log 运行中轮转（改名+重建）：轮转前后的事件都计入。
+
+        MaaEnd 高频日志约 5 分钟轮转一次（2026-10-25 一轮换装转了 8 次），
+        轮转跟随若丢事件会漏判账号。
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            watcher.poll()
+            # 轮转：旧内容改名归档，新建同名文件继续写
+            os.replace(task, os.path.join(folder,
+                                          "maafw.bak.2026.10.25-06.21.58.720.log"))
+            open(task, "w", encoding="utf-8").close()
+            self.append(task, self.success("AccountSwitchStart", 200000013))
+            self.append(task, self.success("DailyRewardStart", 200000019))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertTrue(watcher.has_done_evidence())
+            self.assertEqual(watcher.finish()["task_status"], lw.TASK_COMPLETED)
+
+    def test_rotation_backlog_recovered_from_renamed_archive(self):
+        """轮转瞬间未 poll 的积压行随旧文件一起改名归档——必须从归档找回。
+
+        runner 轮询间隔 5 秒，maafw.log 高频轮转时这段窗口里的任务事件
+        只存在于归档文件中；不找回就会漏判账号（2026-10-25 排查时确认
+        一次运行轮转了 8 次，窗口风险真实存在）。
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            # 模拟 5 秒积压：账号1日常成功已写盘，但尚未 poll
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            # 轮转在 poll 之前发生：归档 + 新建
+            os.replace(task, os.path.join(folder,
+                                          "maafw.bak.2026.10.25-06.21.58.000.log"))
+            open(task, "w", encoding="utf-8").close()
+            self.append(task, self.success("AccountSwitchStart", 200000013))
+            self.append(task, self.success("DailyRewardStart", 200000019))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertTrue(watcher.has_done_evidence())
+            self.assertEqual(watcher.finish()["task_status"], lw.TASK_COMPLETED)
+
+    def test_delayed_gzip_rotation_recovers_only_current_run(self):
+        from datetime import datetime, timedelta
+        import gzip
+
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            self.append(task, self.success("DailyRewardStart", 200000008))
+            watcher.poll()
+            archive = os.path.join(folder, "maafw.bak.2026.11.30-19.10.18.198.log.gz")
+            os.remove(task)
+            self.append(task, "[new live log]")
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertFalse(watcher.has_done_evidence())
+
+            now = datetime.now()
+            with gzip.open(archive, "wt", encoding="utf-8") as file:
+                for when, task_id in ((now - timedelta(days=1), 100000002), (now, 200000014)):
+                    ts = when.isoformat(sep=" ", timespec="milliseconds")
+                    file.write(f"[{ts}] {self.success('DailyRewardStart', task_id)}\n")
+            watcher.poll()
+            watcher.poll()
+            self.assertEqual(watcher._completed_accounts(), 2)
+            self.assertEqual(watcher.finish()["task_status"], lw.TASK_COMPLETED)
+
+    def test_stale_archive_from_previous_run_not_drained(self):
+        """上次运行留下的旧归档（mtime 早于本次监控开始）不得注入本次判定。
+
+        若某天轮转改为原地清空式（不再产生新归档），目录里更大的旧归档
+        会被误当续读目标，把昨天的成功事件行注入今天——守卫按 mtime
+        只认本次运行期间写过的归档。
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            # 本次运行先积累较大 offset（截短后 size < offset 才会触发轮转）
+            with open(task, "a", encoding="utf-8") as f:
+                for _ in range(30):
+                    f.write("本次运行噪声行 " + "x" * 200 + "\n")
+            watcher.poll()
+            # 上次运行的"大归档"：比 offset 长,尾部含昨天的两轮日常成功，
+            # mtime 回拨 1 小时（早于本次监控开始）
+            stale = os.path.join(folder, "maafw.bak.2026-10-24-22.00.00.000.log")
+            with open(stale, "w", encoding="utf-8") as f:
+                for _ in range(50):
+                    f.write("旧噪声行 " + "x" * 200 + "\n")
+                f.write(self.success("DailyRewardStart", 100000001) + "\n")
+                f.write(self.success("DailyRewardStart", 100000002) + "\n")
+            old = time.time() - 3600
+            os.utime(stale, (old, old))
+            # 本次轮转为原地清空式：文件被截短，未产生新归档
+            open(task, "w", encoding="utf-8").close()
+            self.append(task, self.success("DailyRewardStart", 200000012))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            result = watcher.finish()
+            # 只有本次的 1 轮：旧归档的两轮不得注入，否则会误判完成
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+
+
+class TestMaaEndFailureSources(unittest.TestCase):
+    make_watcher = TestMaaEndTwoAccounts.make_watcher
+    append = staticmethod(TestMaaEndTwoAccounts.append)
+    success = staticmethod(TestMaaEndTwoAccounts.success)
+
+    def make_client_watcher(self, folder, old_client_text=""):
+        app = os.path.join(folder, "app.log")
+        task = os.path.join(folder, "maafw.log")
+        service = os.path.join(folder, "go-service.log")
+        client = os.path.join(folder, "mxu-tauri.log")
+        for path in (app, task, service):
+            open(path, "w", encoding="utf-8").close()
+        with open(client, "w", encoding="utf-8") as file:
+            file.write(old_client_text)
+        watcher = lw.MaaEndLogWatcher(
+            daily_plan=(False, False),
+            log_file=app, task_log_file=task, service_log_file=service,
+            client_log_file=client,
+            daily_done_patterns=["收到停止自身请求", "kind: tasks-completed"])
+        watcher.start()
+        return watcher, app, task, service, client
+
+    @staticmethod
+    def client_failure(clock, task_id, name):
+        return ('[2026-10-27][%s][INFO][mxu_lib::commands::telemetry] '
+                '[telemetry] task failure event_id=redacted run_id=redacted '
+                'task_id=%d task=%s' % (clock, task_id, name))
+
+    def test_20261027_zero_daily_success_replay_keeps_failure_reason(self):
+        """19 点实际失败形态：框架日志缺失，客户端仍保留逐任务失败。"""
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, _, _, client = self.make_client_watcher(folder)
+            for clock, task_id, name in (
+                    ("19:11:12", 200000003, "DijiangRewards"),
+                    ("19:13:50", 200000012, "DailyRewards"),
+                    ("19:14:07", 200000013, "AccountSwitch"),
+                    ("19:15:49", 200000019, "DailyRewards")):
+                self.append(client, self.client_failure(clock, task_id, name))
+            self.append(app, "收到停止自身请求")
+            watcher.poll()
+            self.assertTrue(watcher.has_pending_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("0/2", " ".join(result["daily_pending"]))
+            diagnostics = " ".join(result["diagnostics"])
+            self.assertIn("19:13:50", diagnostics)
+            self.assertIn("DailyRewards", diagnostics)
+            self.assertIn("200000012", diagnostics)
+            self.assertIn("DijiangRewards", diagnostics)
+
+    def test_20261027_optional_failure_preserves_two_account_success(self):
+        """21 点形态：可选环境监测失败，两个账号日常成功仍完成。"""
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _, client = self.make_client_watcher(folder)
+            self.append(client, self.client_failure(
+                "21:25:53", 200000010, "EnvironmentMonitoring"))
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertFalse(watcher.has_pending_evidence())
+            self.assertTrue(watcher.has_done_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_COMPLETED)
+            self.assertEqual(result["daily_pending"], [])
+            self.assertIn("EnvironmentMonitoring", " ".join(result["diagnostics"]))
+
+    def test_old_client_failures_do_not_contaminate_new_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            old = self.client_failure("19:13:50", 200000012, "DailyRewards") + "\n"
+            watcher, app, task, _, client = self.make_client_watcher(folder, old)
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(client, self.client_failure(
+                "21:25:53", 200000010, "EnvironmentMonitoring"))
+            self.append(app, "kind: tasks-completed")
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_COMPLETED)
+            self.assertNotIn("19:13:50", " ".join(result["diagnostics"]))
+
+    def test_client_critical_failure_excludes_successful_daily_id(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _, client = self.make_client_watcher(folder)
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(client, self.client_failure(
+                "19:13:50", 200000012, "DailyRewards"))
+            self.append(app, "kind: tasks-completed")
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+
+    def test_framework_task_failed_excludes_id_without_node_failure(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(task, '[INF] [msg=Tasker.Task.Failed] '
+                              '[details={"task_id":200000012,"entry":"DailyRewardStart"}]')
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertTrue(watcher.has_pending_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_INCOMPLETE)
+            self.assertIn("1/2", " ".join(result["daily_pending"]))
+            self.assertIn("DailyRewardStart", " ".join(result["diagnostics"]))
+
+    def test_optional_framework_failure_is_diagnostic_not_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, _ = self.make_watcher(folder)
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(task, '[INF] [msg=Tasker.Task.Failed] '
+                              '[details={"task_id":200000010,"entry":"EnvironmentMonitoringMain"}]')
+            self.append(task, '[INF] [msg=Node.PipelineNode.Failed] '
+                              '[details={"name":"TransientRecognitionRetry","task_id":200000019}]')
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertFalse(watcher.has_pending_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_COMPLETED)
+            self.assertEqual(result["daily_pending"], [])
+            self.assertIn("EnvironmentMonitoringMain", " ".join(result["diagnostics"]))
+            self.assertNotIn("TransientRecognitionRetry", " ".join(result["diagnostics"]))
+
+    def test_false_or_text_go_stop_is_not_a_stop_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, task, service = self.make_watcher(folder)
+            for task_id in (200000012, 200000019):
+                self.append(task, self.success("DailyRewardStart", task_id))
+            self.append(service, '{"message":"resolution check failed", "stop_task":false}')
+            self.append(service, '{"message":"not a boolean", "stop_task":"true"}')
+            self.append(app, "kind: tasks-completed")
+            watcher.poll()
+            self.assertFalse(watcher.has_pending_evidence())
+            result = watcher.finish()
+            self.assertEqual(result["task_status"], lw.TASK_COMPLETED)
+            self.assertEqual(result["diagnostics"], [])
+
+    def test_go_stop_task_json_field_order_and_message_preserved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            watcher, app, _, service = self.make_watcher(folder)
+            self.append(service, '{"message":"resolution check failed", "height":1380, '
+                                 '"account":"private-account-value", "stop_task":true, '
+                                 '"width":2560, "entry":"AccountSwitchStart"}')
+            self.append(app, "收到停止自身请求")
+            watcher.poll()
+            self.assertTrue(watcher.has_pending_evidence())
+            result = watcher.finish()
+            reason = " ".join(result["daily_pending"] + result["diagnostics"])
+            self.assertIn("resolution check failed", reason)
+            self.assertIn("2560×1380", reason)
+            self.assertNotIn("private-account-value", reason)
+            self.assertNotIn('"account"', reason)
 
 
 if __name__ == "__main__":

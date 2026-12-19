@@ -2,7 +2,9 @@
 """game_resolution 单元测试:原神注册表分辨率同步/还原编排逻辑,全部用假注册表。"""
 import os
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import game_resolution  # noqa: E402
@@ -21,6 +23,12 @@ class _FakeReg:
 
 class TestSyncRestore(unittest.TestCase):
     def setUp(self):
+        isolated = tempfile.TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        state_patch = patch.object(game_resolution, "STATE_FILE",
+                                  os.path.join(isolated.name, "state.json"))
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
         self.reg = _FakeReg()
         self._orig = (game_resolution._read_wh, game_resolution._write_wh,
                       game_resolution._read_state, game_resolution._write_state,
@@ -33,7 +41,7 @@ class TestSyncRestore(unittest.TestCase):
         self._state = {}
         game_resolution._read_state = lambda: self._state.get("v")
         game_resolution._write_state = lambda original, target: \
-            self._state.update(v=(tuple(original), tuple(target)))
+            (self._state.update(v=(tuple(original), tuple(target))) or True)
         game_resolution._clear_state = lambda: self._state.clear()
 
     def tearDown(self):
@@ -48,6 +56,38 @@ class TestSyncRestore(unittest.TestCase):
         self.assertEqual(self.reg.values["H"], 1440)
         self.assertEqual(self._state["v"], ((2560, 1600), (2560, 1440)))
         self.assertIn("暂改为", msg)
+
+    def test_state_is_durable_before_registry_changes(self):
+        original_write = game_resolution._write_wh
+
+        def checked_write(path, w, h):
+            self.assertEqual(self._state.get("v"), ((2560, 1600), (2560, 1440)))
+            return original_write(path, w, h)
+
+        game_resolution._write_wh = checked_write
+        self.assertTrue(game_resolution.sync(2560, 1440)[0])
+
+    def test_state_write_failure_never_changes_registry(self):
+        game_resolution._write_state = lambda original, target: False
+        changed, _original, msg = game_resolution.sync(2560, 1440)
+        self.assertFalse(changed)
+        self.assertIn("记录", msg)
+        self.assertEqual(self.reg.writes, [])
+
+    def test_partial_registry_write_preserves_recovery_state(self):
+        def partial_write(path, w, h):
+            if (w, h) == (1920, 1080):
+                self.reg.values["W"] = 1920  # 宽度写入成功，高度写入失败
+            return False
+
+        game_resolution._write_wh = partial_write
+        changed, _original, _msg = game_resolution.sync(1920, 1080)
+        self.assertFalse(changed)
+        self.assertEqual((self.reg.values["W"], self.reg.values["H"]), (1920, 1600))
+        self.assertEqual(self._state["v"], ((2560, 1600), (1920, 1080)))
+        game_resolution._write_wh = lambda path, w, h: self.reg.set(w, h) or True
+        self.assertTrue(game_resolution.restore_pending()[0])
+        self.assertEqual((self.reg.values["W"], self.reg.values["H"]), (2560, 1600))
 
     def test_sync_noop_when_already_target(self):
         self.reg.set(2560, 1440)
@@ -95,6 +135,12 @@ class TestRestorePending(unittest.TestCase):
     """崩溃兜底:进程被强杀/断电后,启动时按状态记录恢复注册表。"""
 
     def setUp(self):
+        isolated = tempfile.TemporaryDirectory()
+        self.addCleanup(isolated.cleanup)
+        state_patch = patch.object(game_resolution, "STATE_FILE",
+                                  os.path.join(isolated.name, "state.json"))
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
         self.reg = _FakeReg()
         self._orig = (game_resolution._read_wh, game_resolution._write_wh,
                       game_resolution._read_state, game_resolution._write_state,
@@ -106,7 +152,7 @@ class TestRestorePending(unittest.TestCase):
         self._state = {}
         game_resolution._read_state = lambda: self._state.get("v")
         game_resolution._write_state = lambda original, target: \
-            self._state.update(v=(tuple(original), tuple(target)))
+            (self._state.update(v=(tuple(original), tuple(target))) or True)
         game_resolution._clear_state = lambda: self._state.clear()
 
     def tearDown(self):
@@ -152,6 +198,15 @@ class TestRestorePending(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(original, (2560, 1600),
                          "原始值必须是用户的 2560x1600,不是残留的 2560x1440")
+        self.assertEqual(self._state["v"], ((2560, 1600), (2560, 1440)))
+
+    def test_failed_pending_restore_keeps_original_and_stops_sync(self):
+        self.reg.set(2560, 1440)
+        self._state["v"] = ((2560, 1600), (2560, 1440))
+        game_resolution._write_wh = lambda path, w, h: False
+        changed, _original, msg = game_resolution.sync(2560, 1440)
+        self.assertFalse(changed)
+        self.assertIn("恢复", msg)
         self.assertEqual(self._state["v"], ((2560, 1600), (2560, 1440)))
 
 

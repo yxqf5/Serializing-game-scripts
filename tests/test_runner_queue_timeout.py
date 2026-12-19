@@ -113,11 +113,12 @@ class TestRunAllQueueTimeout(unittest.TestCase):
         self.assertEqual(events[-1].get("result"), "timeout")
 
     def test_without_cap_all_tasks_run(self):
-        """不限制(0)时保持旧行为:队列正常跑完(脚本正常退出)。"""
+        """不限制(0)时两个脚本都运行；无日志证据时完成状态仍未确认。"""
         p1 = helper_plugin("T1")
         p2 = helper_plugin("T2")
         events, killed, popen = self._run([p1, p2], cap=0, proc_running=False)
-        self.assertEqual(events[-1].get("result"), "completed")
+        self.assertEqual(events[-1].get("result"), "partial")
+        self.assertEqual(events[-1].get("unknown_count"), 2)
         self.assertEqual(popen.call_count, 2)
         self.assertEqual(killed, [])
 
@@ -133,14 +134,17 @@ class TestRunAllQueueTimeout(unittest.TestCase):
 class TestParallelQueueTimeout(unittest.TestCase):
     def test_parallel_skips_launch_after_deadline(self):
         """错峰等待/整轮到点后,并行任务不再拉起新进程。"""
-        runner = make_runner()
+        events = []
+        runner = make_runner(events=events.append)
         runner._queue_deadline = time.time() - 1
         p = helper_plugin("P1")
         results, lock = [], threading.Lock()
         with patch.object(rc.subprocess, "Popen") as popen:
             runner._run_parallel_plugin(0, p, results, lock, 0.0)
         self.assertEqual(popen.call_count, 0)
-        self.assertEqual(results, [("P1", "skipped", rc.TASK_UNKNOWN, None)])
+        self.assertEqual(results, [("P1", "skipped", rc.TASK_INCOMPLETE, None)])
+        self.assertEqual(events[-1]["type"], "task_finished")
+        self.assertEqual(events[-1]["task_status"], rc.TASK_INCOMPLETE)
 
 
 class RewardStubWatcher:

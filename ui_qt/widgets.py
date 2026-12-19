@@ -5,9 +5,10 @@
 取当前主题,不硬编码色值。
 """
 import os
+import shiboken6
 
-from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractButton, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox,
     QDial, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSlider,
@@ -21,18 +22,15 @@ _EXE_ICON_CACHE = {}
 
 
 class WheelFocusGuard(QObject):
-    """滚轮防误改:未点选的值控件不响应滚轮;点选状态只维持到下一次点击/滚动别处。
+    """滚轮防误改:只有明确点击过的值控件才能响应滚轮。
 
     Qt 会把滚轮事件派发给鼠标所指的控件,鼠标扫过 QComboBox/QSpinBox/
     QTimeEdit/QSlider 时不需要点选就能改值——设置页的定时时间、液态玻璃
     调参面板的滑杆被滚轮误改就是这个通病。规则:
 
-    - 控件无焦点:滚轮转发给父级(外层滚动区域照常滚屏),控件值不动;
-    - 点选控件(获得焦点)后:滚轮正常步进/调值;
-    - 点选状态不常驻:此后任何一次鼠标按下落在控件范围之外(点了页面空白、
-      其他控件),或滚轮滚到本窗口其他位置,立即取消其焦点——避免焦点
-      一直挂在控件上,回头扫过又被滚轮悄悄改值。落在其他窗口(下拉弹层、
-      菜单等弹窗)的滚动不解除:弹层内滚动是正常选择操作。
+    - 只有鼠标点击值控件才开启滚轮调值;程序设焦点或悬停都不算选中;
+    - 鼠标离开、点击/滚动别处即解除,避免焦点残留导致回头扫过误改;
+    - 未选中的控件把滚轮转交滚动区域,页面仍可正常滚动。
 
     经 app.installEventFilter 全局安装,对全部页面生效。
     """
@@ -43,40 +41,69 @@ class WheelFocusGuard(QObject):
         # 同一次按下继续发给父级——新目标是旧目标的祖先且中间无其他事件,
         # 即为同一次按下的向上传播,不算「点了别处」。
         self._press_target = None
+        self._armed = None
 
     def eventFilter(self, obj, event):
+        if self._armed is not None and not shiboken6.isValid(self._armed):
+            self._armed = None
         et = event.type()
         if et == QEvent.Type.Wheel:
             self._press_target = None
-            self._disarm_focused(obj)
-            if (_is_value_widget(obj)
-                    and _owning_value_widget(QApplication.focusWidget()) is not obj):
-                parent = obj.parentWidget()
-                if parent is not None:
-                    QApplication.sendEvent(parent, event)
-                else:
-                    event.ignore()
+            owner = _owning_value_widget(obj)
+            if owner is not None and obj.window() is not owner.window():
+                owner = None  # 下拉列表等独立弹层仍按正常列表滚动
+            if self._armed is not None and not _within(obj, self._armed):
+                if isinstance(obj, QWidget) and obj.window() is self._armed.window():
+                    self._disarm()
+            if owner is not None and self._armed is not owner:
+                self._forward_wheel(owner, event)
                 return True
         elif et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
             if (self._press_target is not None
                     and _within(self._press_target, obj)):
                 return False   # 同一次按下在向上传播
             self._press_target = obj
-            self._disarm_focused(obj)
+            value_widget = _owning_value_widget(obj)
+            if value_widget is not None:
+                self._armed = value_widget
+            elif (self._armed is not None and isinstance(obj, QWidget)
+                  and obj.window() is self._armed.window()):
+                self._disarm()
+        elif et == QEvent.Type.Destroy and obj is self._armed:
+            self._armed = None
+        elif et == QEvent.Type.Leave and obj is self._armed:
+            self._disarm()
         else:
             self._press_target = None
         return False
 
-    def _disarm_focused(self, target):
-        """把仍处于点选态的值控件解除焦点(点选态只保留到下一次别处交互)。"""
-        armed = _owning_value_widget(QApplication.focusWidget())
-        if armed is None or not isinstance(target, QWidget):
-            return
-        if _within(target, armed):
-            return
-        if target.window() is not armed.window():
-            return
-        armed.clearFocus()
+    @staticmethod
+    def _forward_wheel(obj, event):
+        """沿祖先链逐层代发滚轮,直到有控件接受(滚动区接管)或到顶。
+
+        真实滚轮的父级传播由窗口系统层(QWidgetWindow)完成;事件过滤器里
+        把事件改投给父级后,父级一旦忽略就终止,不会自动续传——所以必须
+        手动逐层代发,外层 QScrollArea 的 viewport 才有机会接管滚屏。
+        没有任何祖先接受时事件就此吞掉(值不动,页面也无滚动,行为可预期)。
+        """
+        w = obj.parentWidget()
+        while w is not None:
+            ev = QWheelEvent(
+                QPointF(w.mapFromGlobal(event.globalPosition().toPoint())),
+                event.globalPosition(), QPoint(), event.angleDelta(),
+                event.buttons(), event.modifiers(), event.phase(),
+                event.isInverted())
+            QApplication.sendEvent(w, ev)
+            # 停止条件看事件的 accepted 状态:sendEvent 的布尔返回值与
+            # 「控件是否接受」并不一致(QFrame 忽略滚轮也返回 True)
+            if ev.isAccepted():
+                return
+            w = w.parentWidget()
+
+    def _disarm(self):
+        armed, self._armed = self._armed, None
+        if armed is not None:
+            armed.clearFocus()
 
 
 def _is_value_widget(w):
@@ -89,6 +116,8 @@ def _is_value_widget(w):
 
 def _within(child, ancestor):
     """child 的 parentWidget 链能否走到 ancestor(下拉弹层/行编辑等子件都算)。"""
+    if not isinstance(child, QWidget):
+        return False
     w = child
     while w is not None:
         if w is ancestor:
@@ -102,7 +131,7 @@ def _owning_value_widget(w):
 
     无则返回 None。
     """
-    while w is not None:
+    while isinstance(w, QWidget):
         if _is_value_widget(w):
             return w
         w = w.parentWidget()
@@ -111,8 +140,12 @@ def _owning_value_widget(w):
 
 def install_wheel_guard(app):
     """把滚轮防误改过滤器装到整个应用(main()/测试各调一次)。"""
+    existing = getattr(app, "_wheel_focus_guard", None)
+    if existing is not None:
+        return existing
     guard = WheelFocusGuard(app)   # 以 app 为父:随 QApplication 存活
     app.installEventFilter(guard)
+    app._wheel_focus_guard = guard
     return guard
 
 # 游戏头像色板(低饱和,明暗主题通用):按游戏名哈希取色,同名恒定
@@ -167,6 +200,8 @@ class Switch(QAbstractButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        if not self.isEnabled():
+            p.setOpacity(0.42)
         if self.isChecked():
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(t["accent"]))

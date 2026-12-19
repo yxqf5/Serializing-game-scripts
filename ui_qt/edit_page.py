@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """编辑页:移植 build_edit:1141 全部字段 + 高级折叠 + 粘贴填充 + _save_edit:1370 保存。"""
 import os
+import ntpath
 
 import preset_catalog as pc
 import preset_resolver as pr
@@ -223,6 +224,11 @@ class EditPage(QWidget):
         self.e_helper = self._mono_entry()
         av.addWidget(self.e_helper)
 
+        self._adv_label(av, "串行队列结束后关闭（完整 EXE 路径，逗号分隔）",
+                        "补充登记本任务期间新启动的启动器或模拟器。任务开始前已打开的实例会保留。")
+        self.e_queue_cleanup = self._mono_entry()
+        av.addWidget(self.e_queue_cleanup)
+
         # 高级:超时
         self._adv_label(av, "等待游戏启动超时（分钟）")
         self.e_timeout = QSpinBox()
@@ -375,6 +381,7 @@ class EditPage(QWidget):
         self.wait_combo.setCurrentIndex(wi if wi >= 0 else 0)
         self.e_game.setText(", ".join(p.get("game_processes", [])))
         self.e_helper.setText(", ".join(p.get("helper_processes", [])))
+        self.e_queue_cleanup.setText(", ".join(p.get("queue_cleanup_paths") or []))
         try:
             timeout = int(p.get("start_timeout_min", 15))
         except Exception:
@@ -494,6 +501,12 @@ class EditPage(QWidget):
         if not name:
             dlg.showwarning(self, "提示", "请填写显示名称。")
             return
+        cleanup_paths = [path.strip('"') for path in self._split(self.e_queue_cleanup.text())]
+        if any(not ntpath.splitdrive(path)[0] or not ntpath.isabs(path)
+               or not path.lower().endswith(".exe") or "*" in path or "?" in path
+               for path in cleanup_paths):
+            dlg.showwarning(self, "提示", "收尾清单请填写完整的 EXE 路径。")
+            return
         p["name"] = name
         p["launcher"] = self.e_launcher.text().strip().strip('"')
         p["args"] = self.e_args.text().split()
@@ -512,6 +525,7 @@ class EditPage(QWidget):
         p["parallel"] = bool(self.parallel_box.isChecked())
         p["game_processes"] = self._split(self.e_game.text())
         p["helper_processes"] = self._split(self.e_helper.text())
+        p["queue_cleanup_paths"] = cleanup_paths
         p["start_timeout_min"] = int(self.e_timeout.value())
         p["notes"] = self.t_notes.toPlainText().strip()
         p["checklist_done"] = [item for item, var in self._check_vars if var.isChecked()]

@@ -6,12 +6,30 @@
 """
 
 import datetime
+import os
 
 # 设置项默认值(与 settings.json 键名 schedule_* 对应)
 DEFAULT_TIME = "04:00"      # 默认每天 04:00 触发(游戏每日重置后正好挂机)
 DEFAULT_COUNTDOWN_SEC = 60  # 确认框默认倒计时秒数
 DEFAULT_KEEP_AWAKE = True   # 默认等待定时期间阻止电脑自动睡眠
 COUNTDOWN_MIN, COUNTDOWN_MAX = 10, 600
+PLUGIN_FILES_KEY = "schedule_plugin_files"
+
+
+def plugin_file_key(plugin):
+    """插件文件名在改显示名称、拖动排序后保持不变。"""
+    return os.path.basename(plugin.get("_file", ""))
+
+
+def scheduled_plugins(settings, plugins):
+    """按主页顺序返回定时清单；旧配置和「全部」都包含所有已添加任务。"""
+    if PLUGIN_FILES_KEY not in settings:
+        return list(plugins)
+    saved = settings[PLUGIN_FILES_KEY]
+    if not isinstance(saved, list):
+        return []
+    chosen = {key for key in saved if isinstance(key, str) and key}
+    return [p for p in plugins if plugin_file_key(p) in chosen]
 
 
 def parse_hhmm(text):

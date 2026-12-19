@@ -87,7 +87,8 @@ class TestRunnerParallel(unittest.TestCase):
         self.assertEqual(events[0]["total"], 1)
         self.assertEqual(events[0]["parallel_total"], 1)
         self.assertEqual(events[-1]["type"], "queue_finished")
-        self.assertEqual(events[-1]["result"], "completed")
+        self.assertEqual(events[-1]["result"], "partial")
+        self.assertEqual(events[-1]["unknown_count"], 2)
 
     def test_parallel_logs_carry_name_prefix(self):
         logs = []
@@ -101,9 +102,9 @@ class TestRunnerParallel(unittest.TestCase):
         self.assertTrue(any("⇉ [并行] 并行游戏" in m for m in texts))
         # 该任务的所有日志行都带名字前缀，交错时可分辨归属
         self.assertTrue(any(m.startswith("[并行游戏]") and "[启动]" in m for m in texts))
-        self.assertTrue(any(m.startswith("[并行游戏]") and "[完成]" in m for m in texts))
+        self.assertTrue(any(m.startswith("[并行游戏]") and "[运行结束]" in m for m in texts))
         # 串行任务日志不带前缀
-        self.assertTrue(any("[完成] 串行游戏" in m for m in texts))
+        self.assertTrue(any("[运行结束] 串行游戏" in m for m in texts))
 
     def test_summary_includes_both(self):
         logs = []
@@ -129,7 +130,7 @@ class TestRunnerParallel(unittest.TestCase):
         skipped = [e for e in events if e["type"] == "task_finished"
                    and e.get("result") == "skipped"]
         self.assertTrue(skipped and skipped[0].get("name") == "坏并行")
-        self.assertEqual(events[-1]["result"], "completed")
+        self.assertEqual(events[-1]["result"], "partial")
 
     def test_parallel_only_queue(self):
         logs, events = [], []
@@ -139,7 +140,15 @@ class TestRunnerParallel(unittest.TestCase):
         texts = [m for m, _ in logs]
         self.assertTrue(any("共 1 个游戏，其中 1 个并行" in m for m in texts))
         self.assertTrue(any("每日奖励完成情况汇总" in m for m in texts))
-        self.assertEqual(events[-1]["result"], "completed")
+        self.assertEqual(events[-1]["result"], "partial")
+
+    def test_missing_parallel_result_cannot_mark_queue_completed(self):
+        logs, events = [], []
+        runner = _make_runner(logs, events=events)
+        with patch.object(rc.Runner, "_run_parallel_plugin", return_value=None):
+            runner.run_all([self._plugin("未返回结果", parallel=True)])
+        self.assertEqual(events[-1]["result"], "partial")
+        self.assertEqual(events[-1]["unknown_count"], 1)
 
     def test_stop_before_start_launches_nothing(self):
         stop = threading.Event()
@@ -194,7 +203,7 @@ class TestRunnerParallel(unittest.TestCase):
         self.assertEqual(finished[0]["result"], "failed")
         self.assertEqual(finished[1]["result"], "completed")
         self.assertEqual(events[-1]["type"], "queue_finished")
-        self.assertEqual(events[-1]["result"], "completed")
+        self.assertEqual(events[-1]["result"], "partial")
         texts = [m for m, _ in logs]
         self.assertTrue(any("坏任务 发生错误：插件数据畸形" in m for m in texts))
         self.assertTrue(any("每日奖励完成情况汇总" in m for m in texts),

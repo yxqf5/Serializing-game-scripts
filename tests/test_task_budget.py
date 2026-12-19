@@ -45,8 +45,10 @@ def write_task_run(log_dir, date, hms_start, game, minutes, ok,
         "[%s] 开始串行执行，共 1 个游戏。" % hms0,
         header,
         "[%s] [启动] stub.exe" % hms0,
-        conclusion % (end.strftime("%H:%M:%S"), game),
     ]
+    if ok:
+        lines.append("  🎁 [每日完成] 每日奖励 · 已完成：")
+    lines.append(conclusion % (end.strftime("%H:%M:%S"), game))
     record = log_saver.build_run_markdown(
         record_no, start, end, "completed" if ok else "partial",
         [(game, "completed" if ok else "incomplete")], lines)
@@ -72,6 +74,66 @@ class TestCollectTaskRecords(unittest.TestCase):
         self.assertAlmostEqual(records[0]["minutes"], 15.0)
         self.assertAlmostEqual(records[1]["minutes"], 40.0)
         self.assertAlmostEqual(records[2]["minutes"], 10.0)
+
+    def test_compound_plugin_name_keeps_automatic_budget(self):
+        """真实插件名含多个分隔点，结论行必须与完整任务名配对。"""
+        name = "绝区零 · OneDragon · 一条龙"
+        for day, minutes in (("2026-10-20", 12),
+                             ("2026-10-21", 14),
+                             ("2026-10-22", 16)):
+            write_task_run(self.log_dir, day, "05:00:00", name, minutes, ok=True)
+        write_task_run(self.log_dir, "2026-10-23", "05:00:00", name,
+                       120, ok=False)
+        records = rs.collect_task_records(self.log_dir)
+        self.assertEqual([r["name"] for r in records], [name] * 4)
+        self.assertEqual([r["ok"] for r in records],
+                         [True, True, True, False])
+        self.assertEqual(rs.resolve_task_budgets(self.log_dir, [name])[name]["min"],
+                         21)  # (12 + 14 + 16) / 3 × 1.5；失败的 120 分钟不计入
+
+    def test_forced_timeout_is_not_a_success_even_with_daily_evidence(self):
+        now = datetime.datetime(2026, 10, 10, 7, 0, 0)
+        lines = [
+            "[05:00:00] ========== (1/1) 游戏A ==========",
+            "  🎁 [每日完成] 每日奖励 · 已完成：",
+            "[07:00:00] [警告] 本次运行总时长已达上限（120 分钟），强制收尾并关闭游戏。",
+            "[07:00:00] [任务完成] 游戏A · 已完成",
+        ]
+        record = log_saver.build_run_markdown(
+            1, datetime.datetime(2026, 10, 10, 5), now, "completed",
+            [("游戏A", "completed")], lines)
+        log_saver.append_run_record(self.log_dir, record, now=now)
+        records = rs.collect_task_records(self.log_dir)
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["ok"])
+        self.assertEqual(rs.resolve_task_budgets(self.log_dir), {})
+
+    def test_completed_label_without_daily_evidence_is_not_success(self):
+        now = datetime.datetime(2026, 10, 10, 5, 10)
+        lines = ["[05:00:00] ========== (1/1) 游戏A ==========",
+                 "[05:10:00] [任务完成] 游戏A · 已完成"]
+        record = log_saver.build_run_markdown(
+            1, datetime.datetime(2026, 10, 10, 5), now, "completed",
+            [("游戏A", "completed")], lines)
+        log_saver.append_run_record(self.log_dir, record, now=now)
+        self.assertFalse(rs.collect_task_records(self.log_dir)[0]["ok"])
+
+    def test_parallel_forced_warning_does_not_taint_other_success(self):
+        now = datetime.datetime(2026, 10, 10, 5, 20)
+        lines = [
+            "[并行B] [05:00:00] ========== ⇉ [并行] 并行B ==========",
+            "[05:00:00] ========== (1/1) 串行A ==========",
+            "[并行B] [05:15:00] [警告] 本任务耗时已超过上限，强制收尾。",
+            "  🎁 [每日完成] 每日奖励 · 已完成：",
+            "[05:20:00] [任务完成] 串行A · 已完成",
+            "[并行B] [05:20:00] [任务完成] 并行B · 已完成",
+        ]
+        record = log_saver.build_run_markdown(
+            1, datetime.datetime(2026, 10, 10, 5), now, "partial",
+            [("串行A", "completed"), ("并行B", "completed")], lines)
+        log_saver.append_run_record(self.log_dir, record, now=now)
+        by_name = {r["name"]: r["ok"] for r in rs.collect_task_records(self.log_dir)}
+        self.assertEqual(by_name, {"串行A": True, "并行B": False})
 
     def test_cross_midnight_block(self):
         write_task_run(self.log_dir, "2026-10-10", "23:50:00", "游戏A",
@@ -109,7 +171,9 @@ class TestCollectTaskRecords(unittest.TestCase):
             "[并行B] [05:00:00] ========== ⇉ [并行] 并行B ==========",
             "[05:00:03] ========== (1/1) 串行A ==========",
             "[05:00:10] [启动] a.exe",
+            "  🎁 [每日完成] 每日奖励 · 已完成：",
             "[05:23:00] [任务完成] 串行A · 已完成",
+            "[并行B] 🎁 [每日完成] 每日奖励 · 已完成：",
             "[并行B] [05:41:00] [任务完成] 并行B · 已完成",
         ]
         record = log_saver.build_run_markdown(
@@ -127,8 +191,10 @@ class TestCollectTaskRecords(unittest.TestCase):
         now = datetime.datetime(2026, 10, 10, 12, 0, 0)
         lines = [
             "[08:00:00] ========== (1/1) 游戏A ==========",
+            "  🎁 [每日完成] 每日奖励 · 已完成：",
             "[08:30:00] [任务完成] 游戏A · 已完成",
             "[11:00:00] ========== (1/1) 游戏A ==========",
+            "  🎁 [每日完成] 每日奖励 · 已完成：",
             "[11:10:00] [任务完成] 游戏A · 已完成",
         ]
         record = log_saver.build_run_markdown(
@@ -137,44 +203,41 @@ class TestCollectTaskRecords(unittest.TestCase):
         log_saver.append_run_record(self.log_dir, record, now=now)
         records = rs.collect_task_records(self.log_dir)
         self.assertEqual([r["minutes"] for r in records], [30.0, 10.0])
+        self.assertEqual(rs.task_success_minutes(records), {"游戏A": [30.0]})
+        self.assertEqual(rs.resolve_task_budgets(self.log_dir)["游戏A"],
+                         {"min": 45, "avg": 30.0, "n": 1})
+
+    def test_same_day_repeat_after_failure_is_a_supplement(self):
+        write_task_run(self.log_dir, "2026-10-10", "05:00:00", "游戏A", 5, False)
+        write_task_run(self.log_dir, "2026-10-10", "06:00:00", "游戏A", 30, True)
+        write_task_run(self.log_dir, "2026-10-10", "08:00:00", "游戏A", 3, True)
+        self.assertEqual(rs.task_success_minutes(rs.collect_task_records(self.log_dir)),
+                         {})
 
 
 class TestSuggestBudget(unittest.TestCase):
-    def test_insufficient_samples(self):
-        self.assertIsNone(rs.suggest_task_budget_min([10, 10]))
+    def test_first_success_enables_default_automatic_budget(self):
+        self.assertEqual(rs.suggest_task_budget_min([10]), 15)
         self.assertIsNone(rs.suggest_task_budget_min([]))
 
     def test_budget_formula(self):
-        # 平均 10、最慢 12: max(20, 27, 20) = 27
-        self.assertEqual(rs.suggest_task_budget_min([9, 10, 10, 11, 12]), 27)
+        # 平均 10.4 × 1.5 = 15.6，向上取整避免少于要求的倍数。
+        self.assertEqual(rs.suggest_task_budget_min([9, 10, 10, 11, 12]), 16)
 
-    def test_floor_for_fast_games(self):
-        # 平均 2、最慢 3: max(4, 18, 20) = 20
-        self.assertEqual(rs.suggest_task_budget_min([1, 2, 2, 2, 3]), 20)
+    def test_fast_game_has_no_old_twenty_minute_floor(self):
+        self.assertEqual(rs.suggest_task_budget_min([1, 2, 2, 2, 3]), 3)
 
-    def test_ceiling(self):
-        self.assertEqual(rs.suggest_task_budget_min([60, 62, 64, 66, 68]), 90)
+    def test_slow_game_has_no_old_ninety_minute_ceiling(self):
+        self.assertEqual(rs.suggest_task_budget_min([60, 62, 64, 66, 68]), 96)
 
-    def test_outlier_tail_trimmed(self):
-        """完成但没收尾的拖尾长记录(中位数 3 倍以上)不抬高预算。"""
-        # 崩铁 2026-10 实测形态:正常 8~19 分钟,混着 95~120 的拖尾
-        vals = [8, 8, 8, 9, 11, 19, 27, 95, 95, 98, 120]
-        budget = rs.suggest_task_budget_min(vals)
-        trimmed = [8, 8, 8, 9, 11, 19, 27]
-        expect = max(sum(trimmed) / len(trimmed) * 2, max(trimmed) + 15, 20)
-        self.assertEqual(budget, int(round(min(expect, 90))))
-        self.assertLessEqual(budget, 45)
+    def test_every_success_is_included_without_outlier_filter(self):
+        self.assertEqual(rs.suggest_task_budget_min([10, 10, 100]), 60)
 
-    def test_window_uses_recent_only(self):
-        """只看最近 TASK_WINDOW 次:老版本时代的耗时不影响当前预算。"""
-        old = [60] * rs.TASK_WINDOW
-        recent = [10] * rs.TASK_WINDOW
-        self.assertEqual(rs.suggest_task_budget_min(old + recent), 25)
+    def test_all_historical_successes_are_used(self):
+        self.assertEqual(rs.suggest_task_budget_min([60] * 12 + [10] * 12), 53)
 
-    def test_all_tails_fall_back_to_raw(self):
-        """全是拖尾(无正常样本可留)时退回原样本,宁松勿紧而不是 None。"""
-        vals = [100, 300, 900]
-        self.assertIsNotNone(rs.suggest_task_budget_min(vals))
+    def test_subminute_success_has_one_minute_minimum(self):
+        self.assertEqual(rs.suggest_task_budget_min([0]), 1)
 
 
 class TestResolveTaskBudgets(unittest.TestCase):
@@ -190,8 +253,9 @@ class TestResolveTaskBudgets(unittest.TestCase):
             write_task_run(self.log_dir, day, "06:00:00", "游戏B", m + 20, True)
         out = rs.resolve_task_budgets(self.log_dir, ["游戏A"])
         self.assertEqual(list(out), ["游戏A"])
-        self.assertEqual(out["游戏A"]["min"], 30)     # max(14.7*2, 15+15, 20)
+        self.assertEqual(out["游戏A"]["min"], 22)     # (15+15+14)/3 × 1.5
         self.assertEqual(out["游戏A"]["n"], 3)
+        self.assertAlmostEqual(out["游戏A"]["avg"], 14.7)
         # 不限名字时两个游戏都给
         out2 = rs.resolve_task_budgets(self.log_dir)
         self.assertEqual(set(out2), {"游戏A", "游戏B"})
@@ -224,6 +288,20 @@ class TestRunnerTaskBudget(unittest.TestCase):
     """预算到点:关游戏+助手、任务报未完成、队列继续跑后面的任务。"""
 
     BUDGETS = {"T1": {"min": 0.0002, "avg": 15, "n": 30}}   # ~12ms
+
+    def test_mode_precedence_and_disable(self):
+        runner = rc.Runner(lambda _m, level=None: None, None,
+                           task_budgets={"T1": {"min": 23, "avg": 15, "n": 4}})
+        self.assertEqual(runner._task_budget(helper_plugin("T1")), (23, "stats"))
+        self.assertEqual(runner._task_budget(helper_plugin("T1", max_run_min=40)),
+                         (40, "manual"))  # 旧插件没有 mode 也保留手动值
+        self.assertEqual(runner._task_budget(helper_plugin(
+            "T1", max_run_mode="auto", max_run_min=40)), (23, "stats"))
+        self.assertEqual(runner._task_budget(helper_plugin(
+            "T1", max_run_mode="manual", max_run_min=45)), (45, "manual"))
+        off = helper_plugin("T1", max_run_mode="off", max_run_min=40)
+        self.assertEqual(runner._task_budget(off), (None, "off"))
+        self.assertIsNone(runner._max_run_min(off))
 
     @staticmethod
     def _make_running_fake(spec):
@@ -275,13 +353,13 @@ class TestRunnerTaskBudget(unittest.TestCase):
         # 报「判定为卡住」而不是旧的「疑似脚本异常后常驻」
         self.assertIn("判定为卡住，强制收尾", text)
         self.assertNotIn("疑似脚本异常后常驻", text)
-        self.assertIn("该游戏近 30 次成功平均约 15 分钟", text)
+        self.assertIn("该游戏历史 30 次成功平均约 15 分钟", text)
         # 任务报未完成,队列继续跑完第二个任务(而不是像总上限那样截断)
         finished = [e for e in events if e.get("type") == "task_finished"]
         self.assertEqual(len(finished), 2)
         self.assertEqual(finished[0].get("task_status"), rc.TASK_INCOMPLETE)
         self.assertEqual(popen.call_count, 2)
-        self.assertEqual(events[-1].get("result"), "completed")
+        self.assertEqual(events[-1].get("result"), "partial")
 
     def test_game_mode_kills_game_and_continues(self):
         p1 = game_plugin("T1", game_processes=["G-T1.exe"])
@@ -291,7 +369,8 @@ class TestRunnerTaskBudget(unittest.TestCase):
                        "G-T2.exe": "once"})
         self.assertIn(("G-T1.exe", "游戏"), killed)
         self.assertIn("超过该游戏正常上限", text)
-        self.assertIn("继续后续任务", text)
+        # 极短的测试预算可能在游戏出现前或等待过程中到期，两条收尾路径等价。
+        self.assertTrue("继续后续任务" in text or "继续下一个任务" in text)
         finished = [e for e in events if e.get("type") == "task_finished"]
         self.assertEqual(len(finished), 2)
         self.assertEqual(finished[0].get("task_status"), rc.TASK_INCOMPLETE)

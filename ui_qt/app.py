@@ -11,10 +11,10 @@ import datetime
 import os
 import sys
 
-from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
+    QAbstractButton, QApplication, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
     QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
     QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -24,6 +24,8 @@ import power_ctrl
 import runner_core
 import display_ctrl
 import schedule_core
+from app_lifecycle import initialize_lifecycle, record_lifecycle
+from windows_job import current_job_info, maybe_relaunch_outside_kill_job
 from app_paths import resource_path
 from ui_helpers import LogStore, clamp_window_bounds
 
@@ -141,6 +143,8 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = glue.load_settings()
+        from ui_qt.glass import migrate_glass_settings
+        glass_migrated = migrate_glass_settings(self.settings)
         self.plugins = []
         self.controller = RunController(self.settings)
         # 界面日志存储(完整内容可导出/复制),HomePage→LogPanel 共用
@@ -153,6 +157,7 @@ class MainWindow(QMainWindow):
         self._scheduled_preflight = False  # 本轮前检查来自定时触发(警告不弹窗)
         self._sched_awake_held = False     # 定时等待期间的防睡眠是否由本窗口持有
         self._force_quit = False           # 托盘「退出」置位:closeEvent 走真正退出
+        self._quit_after_run = False       # 已确认退出，等待工作线程完成清理
         self._tray_hint_shown = False      # 首次最小化到托盘的气泡只提示一次
 
         self.setWindowTitle("一键长草 · 游戏串行助手")
@@ -173,6 +178,8 @@ class MainWindow(QMainWindow):
         self._settings_save_timer.setSingleShot(True)
         self._settings_save_timer.setInterval(350)
         self._settings_save_timer.timeout.connect(self._flush_settings)
+        if glass_migrated:
+            self.save_settings_soon()
 
         # 运行用时:每秒刷新
         self._elapsed_timer = QTimer(self)
@@ -294,15 +301,37 @@ class MainWindow(QMainWindow):
             self._glass_panel.hide()
 
     def _place_glass_ball(self):
-        """小球固定在窗口右下角:运行条可见时浮于其上,否则贴底。"""
+        """水滴靠右下停放，并自动避开当前页面所有可见按钮。"""
         ball = getattr(self, "_glass_ball", None)
-        if ball is None or not ball.isVisible():
+        # MainWindow 构造期间父窗口还未 show，isVisible() 会返回 False；
+        # 旧逻辑因此直接退出，让入口永远留在默认坐标 (0, 0) 压住 Logo。
+        # isHidden() 只表示我们是否显式隐藏了水滴，适合这里的判断。
+        if ball is None or ball.isHidden():
             return
         c = self.centralWidget()
         above_bar = self.run_bar.isVisible() if hasattr(self, "run_bar") else False
-        lift = 78 if above_bar else 16
-        ball.move(c.width() - ball.width() - 18,
-                  c.height() - ball.height() - lift)
+        lift = 92 if above_bar else 18
+        x = max(12, c.width() - ball.width() - 20)
+        y = max(12, c.height() - ball.height() - lift)
+
+        # 页面不同、窗口缩放后按钮位置都会变化。逐个检查实际可见区域，
+        # 若重叠就把水滴移到该按钮上方，直到落在一个安全空位。
+        obstacles = []
+        for button in c.findChildren(QAbstractButton):
+            if button is ball or not button.isVisibleTo(c):
+                continue
+            try:
+                top_left = button.mapTo(c, QPoint(0, 0))
+                obstacles.append(QRect(top_left, button.size()).adjusted(-10, -10, 10, 10))
+            except Exception:
+                continue
+        for _ in range(len(obstacles) + 1):
+            candidate = QRect(x, y, ball.width(), ball.height())
+            hit = next((r for r in obstacles if r.intersects(candidate)), None)
+            if hit is None:
+                break
+            y = max(12, hit.top() - ball.height() - 12)
+        ball.move(x, y)
 
     def _toggle_glass_tune(self):
         """右下角浮出/收起液态玻璃调参面板。"""
@@ -319,8 +348,10 @@ class MainWindow(QMainWindow):
         self._glass_panel.adjustSize()
         ball = self._glass_ball
         c = self.centralWidget()
-        x = max(8, ball.x() + ball.width() - self._glass_panel.width())
-        y = max(8, ball.y() - self._glass_panel.height() - 10)
+        # 横向从水滴旁展开，底边对齐：大窗口中始终落在日志空白区，
+        # 不像旧竖向弹层那样从第五个任务上方压下来。
+        x = max(8, ball.x() - self._glass_panel.width() - 12)
+        y = max(8, c.height() - self._glass_panel.height() - 24)
         self._glass_panel.move(x, y)
         self._glass_panel.show()
         self._glass_panel.raise_()
@@ -574,12 +605,16 @@ class MainWindow(QMainWindow):
         elif state == "finished":
             title, detail = "本轮任务已结束", message
             result = run_state.get("result")
-            if result == "failed":
+            if result == "cleanup_failed":
+                title, color = "进程清理异常", t["err"]
+            elif result == "failed":
                 color = t["err"]
             elif result == "stopped":
                 color = t["sub"]
             elif result == "timeout":
                 color = t["err"]
+            elif result == "partial":
+                color = t["warn"]
             else:
                 color = t["ok"]
         else:
@@ -629,15 +664,27 @@ class MainWindow(QMainWindow):
 
     def _on_finished(self):
         self.refresh_run_buttons()
+        if self._quit_after_run:
+            # finished 在控制器排水回调里发射；下一次事件循环再关窗。
+            QTimer.singleShot(0, self.close)
 
     # ================= 运行控制 =================
-    def start_run(self, scheduled=False):
-        """开始一轮串行队列;定时触发(scheduled=True)时前检查警告自动通过。"""
-        if self.controller.running or self.controller.preflight_busy:
+    def start_run(self, scheduled=False, scheduled_queue=None):
+        """启动定时清单或主页手动清单，再交由控制器执行前检查。"""
+        if self._quit_after_run or self._task_busy():
             return
-        active = [p for p in self.plugins if p.get("enabled", True)]
+        if scheduled:
+            if scheduled_queue is None:
+                scheduled_queue = schedule_core.scheduled_plugins(self.settings, self.plugins)
+            # 运行副本统一设为启用，保留主页手动勾选和插件文件里的原值。
+            active = [dict(p, enabled=True) for p in scheduled_queue]
+        else:
+            active = [p for p in self.plugins if p.get("enabled", True)]
         if not active:
-            QMessageBox.warning(self, "无法开始", "没有勾选任何游戏，请至少开启一个。")
+            if scheduled:
+                self.append_log("[定时] 清单中没有可运行的游戏，请检查定时任务设置。", level="warn")
+            else:
+                QMessageBox.warning(self, "无法开始", "没有勾选任何游戏，请至少开启一个。")
             return
         # 未开自动切换且当前非 16:9:提醒(开源脚本普遍只适配 16:9)
         if display_ctrl.parse_target(self.settings.get("run_resolution", "off")) is None:
@@ -659,7 +706,7 @@ class MainWindow(QMainWindow):
 
     def _on_preflight_done(self, token, active, issues):
         """前检查结果:error 阻断、warn 询问、通过则清日志并开跑(照旧 _finish_preflight)。"""
-        if self.controller.running:
+        if self.controller.run_in_progress or self.controller.running:
             return
         scheduled = self._scheduled_preflight
         self._scheduled_preflight = False
@@ -699,13 +746,17 @@ class MainWindow(QMainWindow):
             self.home_page.log_panel.render_store()
         except Exception:
             pass
-        self.controller.begin_run(active)
+        self.controller.begin_run(active, scheduled=scheduled)
 
     def stop_run(self):
         self.controller.stop()
 
+    def _task_busy(self):
+        return (self.controller.run_in_progress or self.controller.running
+                or self.controller.preflight_busy)
+
     def refresh_run_buttons(self):
-        busy = self.controller.running or self.controller.preflight_busy
+        busy = self._task_busy()
         can_start_here = self.current_view not in ("add", "edit", "first_run")
         self.global_start_btn.setEnabled(not busy and can_start_here)
         can_stop = self.controller.running and \
@@ -752,8 +803,11 @@ class MainWindow(QMainWindow):
 
     def _quit_from_tray(self):
         """托盘「退出」:置强制退出位后走完整 closeEvent 清理。"""
+        record_lifecycle("tray_exit_requested")
         self._force_quit = True
         self.close()
+        if self.isVisible() and not self._quit_after_run:
+            self._force_quit = False
 
     def show_main_window(self):
         """把主窗口带回前台(最小化还原/隐藏重现/置顶激活)。"""
@@ -766,7 +820,7 @@ class MainWindow(QMainWindow):
         """同步托盘菜单状态与提示文字(refresh_run_buttons/schedule_resync 调用)。"""
         if getattr(self, "_tray", None) is None:
             return
-        busy = self.controller.running or self.controller.preflight_busy
+        busy = self._task_busy()
         state = self.controller.run_state.get("state")
         self._tray_act_start.setEnabled(not busy)
         self._tray_act_stop.setEnabled(
@@ -778,8 +832,8 @@ class MainWindow(QMainWindow):
             self._tray_act_next.setText("定时任务：未勾选任何游戏或时刻无效")
         else:
             self._tray_act_next.setText("定时任务未启用")
-        if self.controller.running:
-            tip = "一键长草助手 · 任务运行中"
+        if self.controller.run_in_progress or self.controller.running:
+            tip = "一键长草助手 · 任务运行或清理中"
         elif self._sched_next is not None:
             tip = "一键长草助手 · 下次定时 %s" % self._sched_next.strftime("%m-%d %H:%M")
         else:
@@ -846,7 +900,7 @@ class MainWindow(QMainWindow):
         self.home_page.refresh_status()
 
     def _fire_scheduled(self, cfg):
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             self.append_log("[定时] %s 到点，但任务正在运行，本次定时执行已跳过。"
                             % cfg["time_text"], level="warn")
             return
@@ -855,10 +909,10 @@ class MainWindow(QMainWindow):
                             "截屏和模拟鼠标，本次已跳过。定时挂机请保持不锁屏"
                             "（显示器可以关闭）。" % cfg["time_text"], level="warn")
             return
-        active = [p for p in self.plugins if p.get("enabled", True)]
+        active = schedule_core.scheduled_plugins(self.settings, self.plugins)
         if not active:
-            self.append_log("[定时] %s 到点，但没有勾选任何游戏，本次定时执行已跳过。"
-                            % cfg["time_text"], level="warn")
+            self.append_log("[定时] %s 到点，但定时清单中没有可运行的游戏，本次已跳过。"
+                            "请检查「设置 → 定时任务」。" % cfg["time_text"], level="warn")
             return
         # 确认框:点「立即运行」或倒计时归零 → 开跑;点「跳过」/Esc → 放弃本次
         try:
@@ -876,7 +930,7 @@ class MainWindow(QMainWindow):
             return
         if proceed:
             self.append_log("[定时] 已确认，开始执行定时任务。", level="ok")
-            self.start_run(scheduled=True)
+            self.start_run(scheduled=True, scheduled_queue=active)
         else:
             self.append_log("[定时] 已跳过本次定时执行（明天 %s 会再次询问）。"
                             % cfg["time_text"], level="warn")
@@ -884,13 +938,17 @@ class MainWindow(QMainWindow):
     def _refresh_card_controls(self):
         """运行中禁用卡片操作(旧 _refresh_card_controls 语义):
         忙闲状态翻转时重建卡片,卡片控件按 controller 状态自行启停。"""
-        busy = bool(self.controller.running or self.controller.preflight_busy)
+        busy = bool(self._task_busy())
         if busy != self._cards_disabled:
             self._cards_disabled = busy
             self.home_page.refresh_cards()
 
     # ================= 路由 =================
     def go(self, name, plugin=None):
+        previous_view = self.current_view
+        if (self.current_view == "settings" and name != "settings"
+                and not self.pages["settings"].confirm_leave()):
+            return
         if name in ("add", "edit"):
             page = self._get_temp_page(name)
             if name == "add":
@@ -918,7 +976,10 @@ class MainWindow(QMainWindow):
                 self.home_page.set_log_focus(False)
             except Exception:
                 pass
-        if name in ("first_run", "settings", "help"):
+        if name == "settings":
+            if previous_view != "settings":
+                w.begin_session()
+        elif name in ("first_run", "help"):
             try:
                 w.refresh()
             except Exception:
@@ -951,7 +1012,7 @@ class MainWindow(QMainWindow):
         self.go("edit", plugin=p)
 
     def add_plugin(self):
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         self.go("add")
 
@@ -980,7 +1041,7 @@ class MainWindow(QMainWindow):
         return -1
 
     def toggle(self, p):
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             self.home_page.refresh_cards()   # 运行中被拦截:还原开关显示
             return
         p["enabled"] = not bool(p.get("enabled", True))
@@ -989,7 +1050,7 @@ class MainWindow(QMainWindow):
 
     def set_all_plugins_enabled(self, enabled: bool):
         """主页「全选 / 全部取消」:批量设置所有游戏的启用状态并逐个落盘。"""
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         changed = False
         for p in self.plugins:
@@ -1002,7 +1063,7 @@ class MainWindow(QMainWindow):
 
     def toggle_parallel(self, p):
         """主页卡片「⇉」快捷开关:切换并行状态并保存。"""
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             self.home_page.refresh_cards()
             return
         p["parallel"] = not bool(p.get("parallel", False))
@@ -1011,14 +1072,14 @@ class MainWindow(QMainWindow):
 
     def move_plugin(self, p, delta):
         """▲▼ 移动:按插件对象定位当前下标。"""
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         idx = self._plugin_index(p)
         if idx >= 0:
             self.move(idx, delta)
 
     def move(self, idx, delta):
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         j = idx + delta
         if j < 0 or j >= len(self.plugins) or idx == j:
@@ -1029,7 +1090,7 @@ class MainWindow(QMainWindow):
 
     def reorder_plugin(self, p, new_index):
         """拖拽落点:把 p 移到 new_index 并落盘 order(_save_orders 语义)。"""
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         idx = self._plugin_index(p)
         if idx < 0:
@@ -1050,7 +1111,7 @@ class MainWindow(QMainWindow):
                 glue.save_plugin(plugin)
 
     def delete_plugin(self, p):
-        if self.controller.running or self.controller.preflight_busy:
+        if self._task_busy():
             return
         answer = QMessageBox.question(
             self, "确认删除",
@@ -1173,12 +1234,34 @@ class MainWindow(QMainWindow):
             self._schedule_window_save()
 
     def closeEvent(self, event):
+        record_lifecycle("close_requested", force=bool(self._force_quit),
+                         after_run=bool(self._quit_after_run),
+                         running=bool(self.controller.run_in_progress or
+                                      self.controller.running))
+        if (not self._quit_after_run and hasattr(self, "pages") and
+                not self.pages["settings"].confirm_leave()):
+            record_lifecycle("close_cancelled", reason="unsaved_settings")
+            event.ignore()
+            self._force_quit = False
+            return
         # 托盘模式(设置「关闭主窗口时=最小化到托盘」,默认开):
         # 点 X 只隐藏窗口,助手与定时任务继续运行;真正退出走托盘菜单「退出」
-        if (not self._force_quit and getattr(self, "_tray", None) is not None
+        if (not self._quit_after_run and not self._force_quit
                 and bool(self.settings.get("close_to_tray", True))):
             event.ignore()
+            tray = getattr(self, "_tray", None)
+            if (tray is None or not QSystemTrayIcon.isSystemTrayAvailable()
+                    or not tray.isVisible()):
+                # 图标对象存在/isVisible=True 也不保证系统托盘实际可用。
+                # 此时隐藏主窗口会失去入口，保留窗口和正在等待的定时任务。
+                self.show_main_window()
+                record_lifecycle("close_kept_visible", reason="tray_unavailable")
+                self.append_log(
+                    "系统托盘图标当前不可用，已保留主窗口，助手与定时任务继续运行。"
+                    "可在设置中调整关闭主窗口时的行为。", level="warn")
+                return
             self.hide()
+            record_lifecycle("hidden_to_tray")
             if not self._tray_hint_shown:
                 self._tray_hint_shown = True
                 try:
@@ -1188,20 +1271,37 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
             return
-        if self.controller.running:
+        if (self.controller.run_in_progress or self.controller.running):
+            if self._quit_after_run:
+                event.ignore()
+                return
             answer = QMessageBox.question(
-                self, "退出确认", "任务仍在运行，确定退出吗？",
+                self, "退出确认", "任务仍在运行。退出前会先停止任务并完成清理，确定退出吗？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No)
             if answer != QMessageBox.StandardButton.Yes:
+                record_lifecycle("close_cancelled", reason="running_confirmation")
                 event.ignore()
                 self._force_quit = False   # 取消退出,还原托盘语义
                 return
-            # 确认退出:标记停止并把本轮已产生的日志落盘——进程即将结束,
-            # 不会再有 __DONE__ 收尾保存,不存的话整轮运行记录全部丢失
-            self.controller.shutdown_save()
-        # 运行被中断时若切换过分辨率,这里兜底恢复(正常路径由 RunController finally 恢复)
-        display_ctrl.restore_if_needed()
+            self._quit_after_run = True
+            self._force_quit = True
+            self._sched_timer.stop()  # 等待清理期间不再触发定时任务
+            self.controller.request_shutdown()
+            record_lifecycle("exit_waiting_for_cleanup")
+            self.append_log("正在停止任务并清理，完成后自动退出。", level="warn")
+            if not self.isVisible():
+                self.show_main_window()
+            event.ignore()
+            return
+        if self.controller.preflight_busy:
+            self.controller.cancel_preflight()
+        # 运行线程已收尾；若桌面恢复仍失败，保留恢复状态供下次启动重试。
+        try:
+            display_ctrl.restore_if_needed()
+        except Exception as exc:
+            self.append_log("[警告] 退出时恢复桌面分辨率失败：%s" % exc,
+                            level="warn")
         # 退出后不再需要定时唤醒/防睡眠/显示器保持(唤醒计时器随句柄关闭失效)
         power_ctrl.cancel_wake_timer()
         if self._sched_awake_held:
@@ -1213,7 +1313,13 @@ class MainWindow(QMainWindow):
         self._settings_save_timer.stop()
         self._save_window_state()
         glue.save_settings(self.settings)
+        record_lifecycle("close_accepted")
         event.accept()
+        # 隐藏到托盘后再 close 不会触发 lastWindowClosed；显式退出须结束事件循环。
+        if self._force_quit or self._quit_after_run:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     # ================= 图标 / 标题栏 =================
     def _load_logo_pixmap(self, size=40):
@@ -1256,11 +1362,24 @@ class MainWindow(QMainWindow):
 def main(argv=None) -> int:
     argv = list(sys.argv if argv is None else argv)
     smoke = "--smoke" in argv
+    initialize_lifecycle(glue.LOG_DIR, smoke=smoke)
+    try:
+        job = current_job_info()
+        record_lifecycle("launcher_job", in_job=job.in_job,
+                         limit_flags=hex(job.limit_flags))
+    except Exception as exc:
+        record_lifecycle("launcher_job_unknown", error=str(exc))
+    if maybe_relaunch_outside_kill_job(
+            smoke=smoke, argv=argv[1:],
+            log=lambda message: record_lifecycle("launcher_handoff", message=message)):
+        record_lifecycle("handoff_process_return")
+        return 0
     _set_app_user_model_id()
     settings = glue.load_settings()
     # 槽内异常/stderr 留档:打包版无控制台,这类故障此前完全无迹可查
     _install_error_capture()
     app = QApplication(argv)
+    app.aboutToQuit.connect(lambda: record_lifecycle("about_to_quit"))
     # 滚轮防误改:鼠标扫过未点选的下拉/数字/时间控件时不改值,改为滚动页面
     widgets.install_wheel_guard(app)
     # 单实例锁(--smoke 冒烟跳过):受设置 single_instance 控制(默认开)。
@@ -1269,6 +1388,7 @@ def main(argv=None) -> int:
     if not smoke and bool(settings.get("single_instance", True)):
         lock_server = _single_instance_server()
         if lock_server is None:
+            record_lifecycle("single_instance_return")
             return 0
     app.setWindowIcon(QIcon(APP_ICON_PNG))
     win = MainWindow()
@@ -1277,7 +1397,12 @@ def main(argv=None) -> int:
             lock_server.nextPendingConnection()
             win.show_main_window()
         lock_server.newConnection.connect(_on_new_connection)
-    win.show()
+    if ("--login-startup" in argv and not smoke and win._tray is not None
+            and QSystemTrayIcon.isSystemTrayAvailable() and win._tray.isVisible()):
+        record_lifecycle("login_startup_to_tray")
+    else:
+        win.show()
+    record_lifecycle("main_window_ready")
     if smoke:
         # 离屏自检:切 6 页 + 灌 3 条日志 + 处理一轮事件后退出
         for name in ("home", "add", "edit", "first_run", "help", "settings"):
@@ -1291,9 +1416,12 @@ def main(argv=None) -> int:
         ])
         app.processEvents()
         print("SMOKE OK")
+        record_lifecycle("smoke_return", exit_code=0)
         return 0
     QTimer.singleShot(0, lambda: None)
-    return app.exec()
+    exit_code = app.exec()
+    record_lifecycle("event_loop_return", exit_code=exit_code)
+    return exit_code
 
 
 if __name__ == "__main__":

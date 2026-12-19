@@ -14,6 +14,11 @@
         {
           "id": "bettergi_onedragon",
           "name": "BetterGI · 一条龙",
+          "log_file_relative": "log/better-genshin-impact*.log",
+          "log_encoding": "utf-8",
+          "daily_done_patterns": ["今日奖励已领取"],
+          "daily_pending_patterns": ["未领取", "手动检查"],
+          "diagnostic_patterns": ["ReadPathSync 目录不存在", "未找到委托.*流程", "委托.*未支持", "共执行 0/", "委托倾向地区.*(?:失败|无法|未验证)"],
           "launcher_filename": "BetterGI.exe",
           "launcher_globs": [
             "**/BetterGI/BetterGI.exe",
@@ -51,6 +56,11 @@
         {
           "id": "m7a_main",
           "name": "March7th · 完整运行",
+          "log_file_relative": "logs/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].log",
+          "log_encoding": "utf-8",
+          "daily_done_patterns": ["每日实训已完成"],
+          "daily_pending_patterns": ["未检测到每日实训奖励", "每日实训未完成"],
+          "stamina_patterns": ["开拓力"],
           "launcher_filename": "March7th Launcher.exe",
           "launcher_globs": [
             "**/March7th Launcher.exe",
@@ -104,6 +114,16 @@
           "wait_mode": "game",
           "helper_processes": [
             "OneDragon-Launcher.exe"
+          ],
+          "adopt_detached_game": true,
+          "log_file_relative": ".log/log.txt",
+          "diagnostic_patterns": ["切换到游戏窗口失败", "无效的.*句柄", "PrintWindow.*(?:超时|失败)", "截图.*(?:超时|失败)", "OCR.*(?:超时|失败)"],
+          "daily_done_patterns": [
+            "指令\\[\\s*活跃度奖励\\s*\\]\\s+执行成功",
+            "返回状态\\s+应用已完成\\s+活跃度奖励(?:\\s|$)"
+          ],
+          "daily_pending_patterns": [
+            "执行失败"
           ],
           "start_timeout_min": 15,
           "setup_checklist": [
@@ -169,6 +189,7 @@
           "launcher_hints": [
             "E:\\Games\\py\\MaaEnd\\MaaEnd.exe"
           ],
+          "log_file_relative": "debug/20*.log",
           "args": [],
           "wait_mode": "helper",
           "helper_processes": [
@@ -176,6 +197,7 @@
           ],
           "start_timeout_min": 15,
           "abort_on_pending": true,
+          "completion_mode": "maaend_two_accounts",
           "daily_done_patterns": [
             "收尾任务已提交",
             "kind: tasks-completed",

@@ -38,6 +38,7 @@ a = Analysis(
         (os.path.join(ROOT, "presets", "catalog.json"), "presets"),
         (os.path.join(ROOT, "assets", "icons", "app.ico"), "assets/icons"),
         (os.path.join(ROOT, "assets", "icons", "app.png"), "assets/icons"),
+        (os.path.join(ROOT, "assets", "wallpapers", "liquid-glass-pearl.png"), "assets/wallpapers"),
         (os.path.join(ROOT, "assets", "fonts"), "assets/fonts"),
         (os.path.join(ROOT, "DISCLAIMER.md"), "."),
     ],
@@ -49,6 +50,13 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+
+# Qt6Core.dll 在 Windows 上使用系统 icuuc.dll 的无版本符号。构建环境的
+# Codex/Poppler PATH 里另有同名 ICU 78 DLL，PyInstaller 会误收进 _internal，
+# 导致 QtCore.pyd 导入时报「找不到指定的程序」(WinError 127)。
+a.binaries = [item for item in a.binaries
+              if os.path.basename(item[0]).lower() not in
+              ("icuuc.dll", "icudt78.dll")]
 
 pyz = PYZ(a.pure)
 

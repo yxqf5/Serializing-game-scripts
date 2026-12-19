@@ -201,9 +201,23 @@ class HeroCard(CornerCard):
                 detail += " · ⇉ 并行：%s" % "、".join(parallel_names)
         elif state == "finished":
             result = snapshot.get("result")
-            headline = {"failed": "本轮结束 · 有任务未成功",
-                        "stopped": "已停止本轮运行",
-                        "timeout": "已达时长上限 · 本轮强制结束"}.get(result, "本轮全部完成")
+            incomplete = int(snapshot.get("incomplete_count", 0) or 0)
+            unknown = int(snapshot.get("unknown_count", 0) or 0)
+            if result == "partial":
+                if incomplete and unknown:
+                    headline = "本轮有任务未完成或未确认"
+                elif incomplete:
+                    headline = "本轮有任务未完成"
+                elif unknown:
+                    headline = "本轮有任务未确认"
+                else:
+                    headline = "本轮未全部确认完成"
+            else:
+                headline = {"cleanup_failed": "进程清理异常",
+                            "failed": "本轮结束 · 有任务未成功",
+                            "stopped": "已停止本轮运行",
+                            "timeout": "已达时长上限 · 本轮强制结束",
+                            "completed": "本轮全部完成"}.get(result, "本轮任务已结束")
             detail = message
         else:
             headline, detail = self._idle_headline, self._idle_detail
@@ -284,7 +298,9 @@ class HomePage(QWidget):
         ctrl = getattr(self.main, "controller", None)
         if ctrl is None:
             return False
-        return bool(getattr(ctrl, "running", False) or getattr(ctrl, "preflight_busy", False))
+        return bool(getattr(ctrl, "run_in_progress", False)
+                    or getattr(ctrl, "running", False)
+                    or getattr(ctrl, "preflight_busy", False))
 
     def _save_settings_soon(self):
         save = getattr(self.main, "save_settings_soon", None)
@@ -356,8 +372,8 @@ class HomePage(QWidget):
         body_l.setContentsMargins(0, 0, 0, 4)
         body_l.setSpacing(0)
         self._body_lay = body_l
-        from ui_qt.glass import GlassCard
-        self._queue_card = GlassCard(self._settings())   # 液态玻璃:材质自绘
+        from ui_qt.glass import ContentCard
+        self._queue_card = ContentCard(self._settings())
         self._queue_card.setObjectName("queueCard")
         self._queue_shadow = QGraphicsDropShadowEffect(self)
         self._queue_card.setGraphicsEffect(self._queue_shadow)
@@ -376,9 +392,9 @@ class HomePage(QWidget):
         """投影随主题:玻璃=rdev 式大软投影(0 12 40 rgba(0,0,0,.25)),其余极轻。"""
         t = theme.current(self._settings())
         if t.get("wallpaper"):
-            self.hero_shadow.setBlurRadius(40)
-            self.hero_shadow.setOffset(0, 12)
-            self.hero_shadow.setColor(QColor(0, 0, 0, 64))
+            self.hero_shadow.setBlurRadius(32)
+            self.hero_shadow.setOffset(0, 8)
+            self.hero_shadow.setColor(QColor(44, 68, 102, 39))
         else:
             self.hero_shadow.setBlurRadius(14)
             self.hero_shadow.setOffset(0, 2)
@@ -386,9 +402,9 @@ class HomePage(QWidget):
         qs = getattr(self, "_queue_shadow", None)
         if qs is not None:
             if t.get("wallpaper"):
-                qs.setBlurRadius(40)
-                qs.setOffset(0, 12)
-                qs.setColor(QColor(0, 0, 0, 64))
+                qs.setBlurRadius(26)
+                qs.setOffset(0, 5)
+                qs.setColor(QColor(44, 68, 102, 27))
             else:
                 qs.setBlurRadius(14)
                 qs.setOffset(0, 2)
